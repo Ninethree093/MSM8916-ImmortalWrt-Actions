@@ -428,7 +428,11 @@ jobs:
         # "ERROR: target/linux failed to build."，不给任何真正原因，
         # 不开详细输出等于盲猜（all-kmods 那次就栽在这上面）。
         echo "===== make target/compile V=s ====="
-        if ! make -j$(nproc) target/compile V=s; then
+        # ALL_KMODS 开启后，内核里会冒出一批新符号
+        # （日志里 NET_DSA_* 那些 "Restart config"），kconfig 会停下来等输入。
+        # CI 里没有 stdin，conf 读到 EOF 就 Error 1。
+        # 用 yes '' 不断喂空行 = 一律接受默认值，把交互变成非交互。
+        if ! yes '' | make -j$(nproc) target/compile V=s; then
           echo "::error::target/compile 失败"
           exit 1
         fi

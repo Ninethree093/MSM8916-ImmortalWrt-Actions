@@ -415,13 +415,23 @@ jobs:
     - name: 准备编译环境（主机工具 → 工具链 → 内核）
       run: |
         cd openwrt
-        for t in tools/install toolchain/install target/compile; do
+        # 主机工具和工具链用安静模式，日志量已经很大
+        for t in tools/install toolchain/install; do
           echo "===== make $t ====="
           if ! make -j$(nproc) "$t"; then
             echo "::error::make $t 失败"
             exit 1
           fi
         done
+
+        # 内核这步单独用 V=s：失败时 OpenWrt 顶层只打一句
+        # "ERROR: target/linux failed to build."，不给任何真正原因，
+        # 不开详细输出等于盲猜（all-kmods 那次就栽在这上面）。
+        echo "===== make target/compile V=s ====="
+        if ! make -j$(nproc) target/compile V=s; then
+          echo "::error::target/compile 失败"
+          exit 1
+        fi
         echo "===== 环境就绪 ====="
         for b in openssl libdeflate-gzip; do
           if [ -x "staging_dir/host/bin/$b" ]; then

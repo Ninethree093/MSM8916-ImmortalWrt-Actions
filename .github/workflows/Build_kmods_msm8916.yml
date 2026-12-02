@@ -432,10 +432,22 @@ jobs:
         # 要求你再跑一次。所以光喂 yes '' 不够，要重跑。
         # 前几轮就是只喂了一次，所以每次都停在 syncconfig Error 1。
         ok=0
-        for attempt in 1 2 3 4; do
+        for attempt in 1 2 3; do
           echo "===== make target/compile V=s（第 $attempt 次）====="
           if yes '' | make -j$(nproc) target/compile V=s; then ok=1; break; fi
-          echo "::warning::第 $attempt 次没通，继续重试（kconfig 需要再落一轮配置）"
+          echo "::warning::第 $attempt 次没通"
+
+          # 单纯重试没用：OpenWrt 已经生成了 .config 并打了 .configured 戳，
+          # 但那份配置里还有没定值的新符号（日志里的 NET_DSA_BCM_SF2 那些），
+          # 所以每轮 syncconfig 都会再提示一次。要在两次尝试之间把配置钉死。
+          _found=0
+          for d in build_dir/target-*/linux-msm89xx_msm8916/linux-*; do
+            [ -d "$d" ] || continue
+            _found=1
+            echo "  → olddefconfig: $d"
+            ( cd "$d" && yes '' | make ARCH=arm64 olddefconfig ) >/dev/null 2>&1 || true
+          done
+          [ "$_found" -eq 1 ] || echo "::warning::没找到 kernel build 目录，无法钉死配置"
         done
         if [ "$ok" -ne 1 ]; then
           echo "::error::target/compile 连续 4 次都失败"

@@ -446,6 +446,11 @@ jobs:
             _found=1
             echo "  → olddefconfig: $d"
             ( cd "$d" && yes '' | make ARCH=arm64 olddefconfig ) >/dev/null 2>&1 || true
+            # 关键：olddefconfig 改了 .config 之后，.config 比 .configured 戳新，
+            # 下一轮 make 会认为戳过期、重新生成 .config，把刚钉好的覆盖掉。
+            # 这就是 #5~#7 三轮死循环的原因。所以钉完要把戳重新打一次。
+            touch "$d/.configured" 2>/dev/null || true
+            echo "    .config=$(date -r "$d/.config" +%s 2>/dev/null || echo -) .configured=$(date -r "$d/.configured" +%s 2>/dev/null || echo -)"
           done
           [ "$_found" -eq 1 ] || echo "::warning::没找到 kernel build 目录，无法钉死配置"
         done

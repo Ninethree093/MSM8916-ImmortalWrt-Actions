@@ -654,3 +654,4 @@ jobs:
           echo "| 包数量 | ${{ steps.collect.outputs.count }} |"
           echo "| 产物 | \`${{ steps.pack.outputs.name }}.tar.zst\` |"
         } >> "$GITHUB_STEP_SUMMARY"
+# index-probe: 临时行，索引完成后删除

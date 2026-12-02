@@ -10,18 +10,17 @@
 
 本仓库只保留 msm8916 相关的编译流程，其它机型（mt7620 / mt7621 / mt7628 / XG-040G / sy108 等）已移除。
 
-## 关于本仓库（Fork 说明）
+## 关于本仓库
 
-本仓库 fork 自 [`xuxin1955/Actions`](https://github.com/xuxin1955/Actions)，但内容已经大改：只保留 msm8916、工作流重写、主分支改为 `immortalwrt`。所以在 GitHub 上仍会显示 “forked from”。
+本仓库最初 fork 自 [`xuxin1955/Actions`](https://github.com/xuxin1955/Actions)（再往上是 [`P3TERX/Actions-OpenWrt`](https://github.com/P3TERX/Actions-OpenWrt)），现在已**脱离 fork 网络**，是独立仓库。
 
-因为它还是 fork，有三点要注意：
+内容上只保留 msm8916：工作流全部重写，主分支为 `immortalwrt`，其它机型（mt7620 / mt7621 / mt7628 / XG-040G / sy108 等）已移除。
 
-- **不要点 “Sync fork”**：上游是另一套多机型项目，同步会把它的工作流和配置合进来，覆盖这里的改动。要跟随 immortalwrt 上游更新，改编译时的 `source` 下拉就行。
-- **提 PR 请指向本仓库**：fork 的默认 PR 目标是父仓库，别提交到上游去。
-- **许可证沿用 fork 继承的 GPL-3.0**（覆盖本仓库自有文件），`scripts/msm89xx` 另按上游 GPL-2.0，详见文末「许可证」。
+因为是独立仓库，这几点和以前不同：
 
-> 旧的 `main` 分支（fork 时带过来的历史内容）已删除，现在只有 `immortalwrt` 一个分支，“Sync fork” 按钮也随之消失，不会误点。
-
+- **没有 “Sync fork” 按钮**，不会被上游误覆盖。要跟随 immortalwrt 上游更新，改编译时的 `source` 下拉就行。
+- **提 PR 直接指向本仓库**，不会再默认提交到上游。
+- **许可证义务不因脱离 fork 而变**：自有文件沿用一路继承下来的 GPL-3.0（见文末「许可证」），上游署名保留在「致谢」一节。
 ## 工作流
 
 | 工作流 | 作用 |
@@ -347,7 +346,7 @@ package/network/config/firewall4/patches/001-firewall4-add-support-for-fullcone-
 
 | 部分 | 许可证 |
 | --- | --- |
-| 自有文件（`.github/workflows/`、`diy-part*.sh`、`check-patches.sh`、`config/`、`scripts/files-8916/`） | [GPL-3.0](LICENSE)（继承自上游 `xuxin1955/Actions`） |
+| 自有文件（`.github/workflows/`、`diy-part*.sh`、`check-patches.sh`、`config/`、`scripts/files-8916/`） | [GPL-3.0](LICENSE)（沿用上游 `xuxin1955/Actions` 的 GPL-3.0） |
 | `scripts/msm89xx/`（immortalwrt / OpenWrt 源码） | GPL-2.0 为主，逐文件以 SPDX 为准，见 [LICENSE.md](scripts/msm89xx/LICENSE.md) |
 | `flash.zip` 内的第三方工具与厂商镜像 | 见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) |
 

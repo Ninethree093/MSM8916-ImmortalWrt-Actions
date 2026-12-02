@@ -58,3 +58,4 @@ jobs:
           name: msm8916-bootloader
           path: out/
           if-no-files-found: error
+# reindex probe

@@ -427,35 +427,69 @@ jobs:
         # 内核这步单独用 V=s：失败时 OpenWrt 顶层只打一句
         # "ERROR: target/linux failed to build."，不给任何真正原因，
         # 不开详细输出等于盲猜（all-kmods 那次就栽在这上面）。
-        # kconfig 发现新符号时会这样：提示 "* Restart config..."，
-        # 取默认值写回 .config，然后**主动返回非 0**，
-        # 要求你再跑一次。所以光喂 yes '' 不够，要重跑。
-        # 前几轮就是只喂了一次，所以每次都停在 syncconfig Error 1。
+        #
+        # ===== #3~#8 六次失败的真正机制（重试解决不了，重试是幂等的）=====
+        #   1) 每次 make target/compile 都先用 kconfig.pl 把 config-6.12 +
+        #      已选 kmod 的 KCONFIG 行合并成 .config.set；随后
+        #      `cmp -s .config.set .config.prev || { cp .config.set .config; ... }`
+        #      —— 内容相同就不覆盖 .config。所以「上一轮钉好的配置」既不会被
+        #      保留成新内容，也不会被覆盖，只是原样躺着。
+        #   2) ALL_KMODS 全开时，上千个 kmod 带进来一批 config-6.12 里根本没有的
+        #      内核符号（NET_DSA_BCM_SF2 / NET_DSA_LOOP / ARM64_AMU_EXTN /
+        #      ARM64_TLB_RANGE …），全是 (NEW)。
+        #   3) conf --syncconfig 遇到 (NEW) 符号会提示，取完默认值后打
+        #      "* Restart config..."，然后 exit 1 **并且不落盘**。
+        #      证据：三次尝试 .config 的 mtime 全程都是 1796213118，一秒没动。
+        #   4) 于是下一轮面对的还是同一份残缺 .config，重试 3 次和 300 次一样。
+        #
+        # ===== 为什么 `make ARCH=arm64 olddefconfig` 那版没生效 =====
+        #   一进 make 就先触发 include/config/auto.conf 的 syncconfig 规则，
+        #   同样 exit 1，olddefconfig 这个 target 根本没轮到执行；错误还被
+        #   `>/dev/null 2>&1 || true` 吞了，所以日志里看着「跑了」其实什么都没做。
+        #
+        # ===== 正确做法 =====
+        #   绕过 make 的前置依赖，直接用 kconfig 的 conf 二进制跑 --olddefconfig：
+        #   它不提示、不 restart，一次就把所有 (NEW) 符号按默认值写进 .config。
+        #   再把用旧 .config 生成的 auto.conf / autoconf.h 删掉，逼 make 用新的重建。
+        pin_kernel_config() {
+          d="$1"
+          conf="$d/scripts/kconfig/conf"
+          if [ ! -x "$conf" ]; then
+            echo "::warning::$conf 不存在，本轮跳过（下一轮 make 会重新编出来）"
+            return 1
+          fi
+          echo "  → conf --olddefconfig: $d"
+          # SRCARCH 必须给：Kconfig 顶层 source "arch/$(SRCARCH)/Kconfig"，
+          # 只给 ARCH 不够，缺了它 arch//Kconfig 直接找不到。
+          ( cd "$d" && ARCH=arm64 SRCARCH=arm64 ./scripts/kconfig/conf --olddefconfig Kconfig )
+          # .config 变了，旧的 auto.conf 必须删，否则 make 认为配置没变化
+          rm -f "$d/include/config/auto.conf" \
+                "$d/include/config/auto.conf.cmd" \
+                "$d/include/config/tristate.conf" \
+                "$d/include/generated/autoconf.h"
+          # 防一手：.config.prev 缺失时 OpenWrt 会无条件用 .config.set 覆盖 .config，
+          # 把刚钉好的结果冲掉。先让它等于 .config.set，cmp 就会判定相同、不覆盖。
+          [ -f "$d/.config.prev" ] || cp "$d/.config.set" "$d/.config.prev" 2>/dev/null || true
+          echo "    .config mtime=$(date -r "$d/.config" +%s 2>/dev/null || echo -) 行数=$(wc -l < "$d/.config" 2>/dev/null || echo -)"
+        }
+
         ok=0
+        attempt=0
         for attempt in 1 2 3; do
           echo "===== make target/compile V=s（第 $attempt 次）====="
           if yes '' | make -j$(nproc) target/compile V=s; then ok=1; break; fi
           echo "::warning::第 $attempt 次没通"
 
-          # 单纯重试没用：OpenWrt 已经生成了 .config 并打了 .configured 戳，
-          # 但那份配置里还有没定值的新符号（日志里的 NET_DSA_BCM_SF2 那些），
-          # 所以每轮 syncconfig 都会再提示一次。要在两次尝试之间把配置钉死。
           _found=0
           for d in build_dir/target-*/linux-msm89xx_msm8916/linux-*; do
             [ -d "$d" ] || continue
             _found=1
-            echo "  → olddefconfig: $d"
-            ( cd "$d" && yes '' | make ARCH=arm64 olddefconfig ) >/dev/null 2>&1 || true
-            # 关键：olddefconfig 改了 .config 之后，.config 比 .configured 戳新，
-            # 下一轮 make 会认为戳过期、重新生成 .config，把刚钉好的覆盖掉。
-            # 这就是 #5~#7 三轮死循环的原因。所以钉完要把戳重新打一次。
-            touch "$d/.configured" 2>/dev/null || true
-            echo "    .config=$(date -r "$d/.config" +%s 2>/dev/null || echo -) .configured=$(date -r "$d/.configured" +%s 2>/dev/null || echo -)"
+            pin_kernel_config "$d" || true
           done
           [ "$_found" -eq 1 ] || echo "::warning::没找到 kernel build 目录，无法钉死配置"
         done
         if [ "$ok" -ne 1 ]; then
-          echo "::error::target/compile 连续 4 次都失败"
+          echo "::error::target/compile 连续 $attempt 次都失败"
           exit 1
         fi
         echo "===== 环境就绪 ====="

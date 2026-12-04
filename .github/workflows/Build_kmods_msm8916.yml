@@ -459,9 +459,40 @@ jobs:
             return 1
           fi
           echo "  → conf --olddefconfig: $d"
-          # SRCARCH 必须给：Kconfig 顶层 source "arch/$(SRCARCH)/Kconfig"，
-          # 只给 ARCH 不够，缺了它 arch//Kconfig 直接找不到。
-          ( cd "$d" && ARCH=arm64 SRCARCH=arm64 ./scripts/kconfig/conf --olddefconfig Kconfig )
+          # 直接调 conf 时没有 make 帮忙导出变量：Kconfig 的编译器探测会拿空的
+          # srctree + 空的 CC 去跑 /scripts/cc-version.sh，报
+          #   sh: 1: /scripts/cc-version.sh: not found
+          #   scripts/Kconfig.include:45: Sorry, this C compiler is not supported.
+          # 然后**一个字都不写**。#9 就是这么白跑的：.config 的 mtime 三轮没变。
+          # 所以要把 make 平时导出的这套补上。变量只放在子 shell 里，
+          # 免得 CC/ARCH 泄漏到后面真正的 make，影响 OpenWrt 的包编译。
+          _tc=$(echo "$PWD"/staging_dir/toolchain-*/bin)
+          _hostbin="$PWD/staging_dir/host/bin"
+          if [ ! -x "$_tc/aarch64-openwrt-linux-musl-gcc" ]; then
+            echo "::warning::工具链不在 $_tc，编译器探测大概率还是会失败"
+          fi
+
+          # olddefconfig 通常一轮就收敛；万一还有依赖反转带出的新符号，
+          # 就跑到 .config 不再变化为止（最多 3 轮）。
+          for _pass in 1 2 3; do
+            cp -f "$d/.config" "$d/.config.pin" 2>/dev/null || true
+            if ! ( cd "$d" && \
+                   PATH="$_tc:$_hostbin:$PATH" \
+                   srctree=. ARCH=arm64 SRCARCH=arm64 \
+                   CROSS_COMPILE=aarch64-openwrt-linux-musl- \
+                   CC=aarch64-openwrt-linux-musl-gcc HOSTCC=gcc \
+                   ./scripts/kconfig/conf --olddefconfig Kconfig ); then
+              echo "::error::conf --olddefconfig 失败（原因见上面的 Kconfig 报错）"
+              rm -f "$d/.config.pin"
+              return 1
+            fi
+            if cmp -s "$d/.config" "$d/.config.pin"; then
+              echo "    ✓ 第 $_pass 轮收敛"
+              break
+            fi
+            echo "    · 第 $_pass 轮有变化，继续"
+          done
+          rm -f "$d/.config.pin"
           # .config 变了，旧的 auto.conf 必须删，否则 make 认为配置没变化
           rm -f "$d/include/config/auto.conf" \
                 "$d/include/config/auto.conf.cmd" \

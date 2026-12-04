@@ -464,6 +464,9 @@ jobs:
           #   sh: 1: /scripts/cc-version.sh: not found
           #   scripts/Kconfig.include:45: Sorry, this C compiler is not supported.
           # 然后**一个字都不写**。#9 就是这么白跑的：.config 的 mtime 三轮没变。
+          # Kconfig.include 有 4 道硬检查，缺一个整段解析就失败：
+          #   command -v $(CC) / command -v $(LD) / cc-version.sh /
+          #   as-version.sh / ld-version.sh —— #10 补齐 CC 后卡在 ld-version.sh。
           # 所以要把 make 平时导出的这套补上。变量只放在子 shell 里，
           # 免得 CC/ARCH 泄漏到后面真正的 make，影响 OpenWrt 的包编译。
           _tc=$(echo "$PWD"/staging_dir/toolchain-*/bin)
@@ -480,7 +483,13 @@ jobs:
                    PATH="$_tc:$_hostbin:$PATH" \
                    srctree=. ARCH=arm64 SRCARCH=arm64 \
                    CROSS_COMPILE=aarch64-openwrt-linux-musl- \
-                   CC=aarch64-openwrt-linux-musl-gcc HOSTCC=gcc \
+                   CC=aarch64-openwrt-linux-musl-gcc \
+                   LD=aarch64-openwrt-linux-musl-ld \
+                   AR=aarch64-openwrt-linux-musl-ar \
+                   NM=aarch64-openwrt-linux-musl-nm \
+                   OBJCOPY=aarch64-openwrt-linux-musl-objcopy \
+                   STRIP=aarch64-openwrt-linux-musl-strip \
+                   HOSTCC=gcc HOSTLD=ld \
                    ./scripts/kconfig/conf --olddefconfig Kconfig ); then
               echo "::error::conf --olddefconfig 失败（原因见上面的 Kconfig 报错）"
               rm -f "$d/.config.pin"

@@ -547,21 +547,38 @@ jobs:
         cd openwrt
         echo "===== ccache BEFORE ====="
         ccache --show-stats
+        LOG="$GITHUB_WORKSPACE/pkg-build.log"
+        : > "$LOG"
         set +e
-        RC=0
         for t in ${{ steps.targets.outputs.targets }}; do
           echo "===== make $t/compile ====="
-          make -j$(nproc) "$t/compile" V=s
-          r=$?
+          # -k：全量编 kmod 时上游个别包的依赖声明本身就有问题——例如
+          # kmod-usb-gadget-fs 的 g_ffs.ko 引用了 kmod-usb-gadget-eth 的
+          # u_ether.ko，却没声明这个依赖。一个包挂掉不该把另外几百个也带走，
+          # 否则 all-kmods 永远编不完。真正的门禁放在下一步「收集产物」：
+          # 请求的包必须真的产出，产不出来才报错。
+          make -k -j$(nproc) "$t/compile" V=s 2>&1 | tee -a "$LOG"
+          r=${PIPESTATUS[0]}
           if [ $r -ne 0 ]; then
-            echo "::warning::$t 编译失败（退出码 $r），继续下一个目标"
-            RC=$r
+            echo "::warning::$t 有包编译失败（退出码 $r），继续下一个目标"
           fi
         done
         set -e
         echo "===== ccache AFTER ====="
         ccache --show-stats
-        exit $RC
+
+        echo "===== 失败清单 ====="
+        # 只抓包级别的失败（.../<包名>.apk] Error N），内核目录里那些已经重试过
+        grep -oE '/[A-Za-z0-9._+-]+\.apk\] Error [0-9]+' "$LOG" \
+          | sed 's#^/##; s#\.apk\] Error [0-9]*##' | sort -u > "$GITHUB_WORKSPACE/pkg-failed.txt" || true
+        N=$(wc -l < "$GITHUB_WORKSPACE/pkg-failed.txt" 2>/dev/null || echo 0)
+        if [ "${N:-0}" -gt 0 ]; then
+          echo "有 $N 个包没能产出（其余包照常，下一步会核对请求的包）："
+          head -50 "$GITHUB_WORKSPACE/pkg-failed.txt" | sed 's/^/  - /'
+          echo "::warning::$N 个包编译失败，已跳过"
+        else
+          echo "没有包级失败"
+        fi
 
     - name: 收集产物
       id: collect
@@ -581,6 +598,10 @@ jobs:
           if [ ! -e "$b" ] && cp "$f" "$b"; then RAW=$((RAW+1)); fi
         done
         echo "编译产出 $RAW 个包"
+        if [ "$RAW" -eq 0 ]; then
+          echo "::error::一个包都没编出来，先看上面「失败清单」"
+          exit 1
+        fi
 
         # 包名归一：从文件名剥掉版本和发布号
         #   kmod-fs-exfat-6.12.103-r1.apk   -> kmod-fs-exfat

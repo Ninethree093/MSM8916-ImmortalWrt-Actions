@@ -10,7 +10,7 @@ name: Build_kmods_msm8916
 # 做法：
 #   1. 从目标 Release 里取 config.<机型>.config（固件构建时实际用的完整 .config）
 #   2. 用同一分支/tag 克隆源码，跑同一套 target 覆盖与 feeds 钉版
-#   3. 只编请求的包（或全部 kmod），不产固件
+#   3. 只编请求的那几个包（不支持全量），不产固件
 #   4. 打包成 tar.zst，附兼容性说明，传回同一个 Release
 #
 # 注意：产物只对「同一个 Release 编译出来的固件」有效。vermagic 与内核配置绑定，
@@ -59,7 +59,7 @@ on:
           - sp970v11
           - sp970v10
       packages:
-        description: ' ← 要编的包，空格或逗号分隔（如 kmod-fs-exfat）。all-kmods = 全量，很慢且可能撞上游打包坑'
+        description: ' ← 要编的包，空格或逗号分隔，如 kmod-fs-exfat 或 kmod-fs-exfat,kmod-usb-net-rtl8152'
         required: true
         default: kmod-fs-exfat
         type: string
@@ -193,14 +193,20 @@ jobs:
         # ---- 包清单 ----
         PKGS=$(printf '%s' "$PKGS_IN" | tr ',' ' ' | tr -s ' ' | sed 's/^ *//; s/ *$//')
         if [ -z "$PKGS" ]; then
-          echo "::error::packages 不能为空；填空格分隔的包名，或 all-kmods"
+          echo "::error::packages 不能为空；填空格或逗号分隔的包名，如 kmod-fs-exfat"
           exit 1
         fi
-        echo "packages=$PKGS" >> "$GITHUB_OUTPUT"
+        # 全量模式已移除：开 ALL_KMODS 会把上千个 kmod 一起打开，编两小时起步，
+        # 产物最后还要被固件 manifest 过滤掉 99%；而且非上游 target 上容易撞上游
+        # 自己的依赖声明问题（如 kmod-usb-gadget-fs 缺 u_ether.ko 的依赖）。
+        # 现在只接受明确的包名，误填 all-kmods 直接拦下。
         case " $PKGS " in
-          *" all-kmods "*) echo "mode=all-kmods" >> "$GITHUB_OUTPUT"; echo "模式: 全部内核模块" ;;
-          *)               echo "mode=requested" >> "$GITHUB_OUTPUT"; echo "模式: 指定包 -> $PKGS" ;;
+          *" all-kmods "*)
+            echo "::error::all-kmods 已移除，请填具体包名，如 kmod-fs-exfat"
+            exit 1 ;;
         esac
+        echo "packages=$PKGS" >> "$GITHUB_OUTPUT"
+        echo "模式: 指定包 -> $PKGS"
 
     - name: Show hardware info
       run: |
@@ -301,28 +307,15 @@ jobs:
         # 固件构建时留下的 .config 可能带着绝对路径缓存项，先清掉
         sed -i '/^CONFIG_CCACHE_DIR=/d' .config
 
-        if [ "${{ steps.rel.outputs.mode }}" = "all-kmods" ]; then
-          echo "→ 打开 CONFIG_ALL_KMODS"
-
-          # 光设 ALL_KMODS 不够：.config 里那上千行
-          # "# CONFIG_PACKAGE_kmod-xxx is not set" 是显式关闭，优先级高于
-          # ALL_KMODS 的默认开启。不清掉，实际只会编固件自带的那 143 个。
-          sed -i '/^# CONFIG_PACKAGE_kmod-.* is not set$/d' .config
-          grep -q '^# CONFIG_ALL_KMODS is not set' .config \
-            && sed -i 's/^# CONFIG_ALL_KMODS is not set/CONFIG_ALL_KMODS=y/' .config \
-            || echo 'CONFIG_ALL_KMODS=y' >> .config
-          grep -q '^CONFIG_ALL_KMODS=y' .config || echo 'CONFIG_ALL_KMODS=y' >> .config
-        else
-          for p in ${{ steps.rel.outputs.packages }}; do
-            echo "→ 选中 $p"
-            sed -i "/^CONFIG_PACKAGE_${p}=/d; /^# CONFIG_PACKAGE_${p} is not set/d" .config
-            echo "CONFIG_PACKAGE_${p}=y" >> .config
-          done
-        fi
+        # 只编请求的包：把它们在 .config 里打开。全量模式已移除，理由见文件头。
+        for p in ${{ steps.rel.outputs.packages }}; do
+          echo "→ 选中 $p"
+          sed -i "/^CONFIG_PACKAGE_${p}=/d; /^# CONFIG_PACKAGE_${p} is not set/d" .config
+          echo "CONFIG_PACKAGE_${p}=y" >> .config
+        done
 
         echo "--- 追加后的关键行 ---"
-        grep -E '^CONFIG_(ALL_KMODS|PACKAGE_(kmod|luci-app))' .config | tail -5 || true
-
+        grep -E '^CONFIG_PACKAGE_(kmod|luci-app)' .config | tail -5 || true
     - name: make defconfig
       run: |
         cd openwrt
@@ -336,30 +329,16 @@ jobs:
     - name: 校验请求的包确实可选
       run: |
         cd openwrt
-        if [ "${{ steps.rel.outputs.mode }}" = "all-kmods" ]; then
-          grep -q '^CONFIG_ALL_KMODS=y' .config || { echo "::error::CONFIG_ALL_KMODS 未生效"; exit 1; }
-          N=$(grep -cE '^CONFIG_PACKAGE_kmod-.*=[my]$' .config || true)
-          echo "defconfig 后启用的 kmod 数量: $N"
-          # 只检查 ALL_KMODS=y 这一行在不在是不够的：它在，但 kmod 全被显式关闭时，
-          # 编译仍然只会出固件自带的那几个。改用数量做硬断言，假通过要能拦住。
-          if [ "${N:-0}" -lt 500 ]; then
-            echo "::error::CONFIG_ALL_KMODS 没真正生效，只启用了 $N 个 kmod（应该上千）"
-            exit 1
+        FAIL=0
+        for p in ${{ steps.rel.outputs.packages }}; do
+          if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+            echo "  [OK] $p"
+          else
+            echo "  [FAIL] $p 被 defconfig 丢弃（该包在当前内核/分支下不可用，或包名写错）"
+            FAIL=$((FAIL+1))
           fi
-          echo "✅ ALL_KMODS 已生效（$N 个 kmod）"
-        else
-          FAIL=0
-          for p in ${{ steps.rel.outputs.packages }}; do
-            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
-              echo "  [OK] $p"
-            else
-              echo "  [FAIL] $p 被 defconfig 丢弃（该包在当前内核/分支下不可用，或包名写错）"
-              FAIL=$((FAIL+1))
-            fi
-          done
-          [ "$FAIL" -eq 0 ] || { echo "::error::$FAIL 个包不可用"; exit 1; }
-        fi
-
+        done
+        [ "$FAIL" -eq 0 ] || { echo "::error::$FAIL 个包不可用"; exit 1; }
     - name: Cache ccache
       uses: actions/cache@v5
       with:
@@ -388,19 +367,14 @@ jobs:
       run: |
         chmod +x scripts/find-package.sh
         TARGETS=""
-        if [ "${{ steps.rel.outputs.mode }}" = "all-kmods" ]; then
-          # 绝大多数 kmod 在 package/kernel/linux（modules/*.mk），WiFi 驱动在 mac80211
-          TARGETS="package/kernel/linux package/kernel/mac80211"
-        else
-          for p in ${{ steps.rel.outputs.packages }}; do
-            d=$(scripts/find-package.sh "$GITHUB_WORKSPACE/openwrt" "$p") || {
-              echo "::error::无法解析包 $p 的编译目录"
-              exit 1
-            }
-            echo "  $p -> $d"
-            case " $TARGETS " in *" $d "*) ;; *) TARGETS="$TARGETS $d" ;; esac
-          done
-        fi
+        for p in ${{ steps.rel.outputs.packages }}; do
+          d=$(scripts/find-package.sh "$GITHUB_WORKSPACE/openwrt" "$p") || {
+            echo "::error::无法解析包 $p 的编译目录"
+            exit 1
+          }
+          echo "  $p -> $d"
+          case " $TARGETS " in *" $d "*) ;; *) TARGETS="$TARGETS $d" ;; esac
+        done
         TARGETS="${TARGETS# }"
         echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
         echo "===== 编译目标 ====="
@@ -426,7 +400,7 @@ jobs:
 
         # 内核这步单独用 V=s：失败时 OpenWrt 顶层只打一句
         # "ERROR: target/linux failed to build."，不给任何真正原因，
-        # 不开详细输出等于盲猜（all-kmods 那次就栽在这上面）。
+        # 不开详细输出等于盲猜（最早那次就栽在这上面）。
         #
         # ===== #3~#8 六次失败的真正机制（重试解决不了，重试是幂等的）=====
         #   1) 每次 make target/compile 都先用 kconfig.pl 把 config-6.12 +
@@ -434,9 +408,9 @@ jobs:
         #      `cmp -s .config.set .config.prev || { cp .config.set .config; ... }`
         #      —— 内容相同就不覆盖 .config。所以「上一轮钉好的配置」既不会被
         #      保留成新内容，也不会被覆盖，只是原样躺着。
-        #   2) ALL_KMODS 全开时，上千个 kmod 带进来一批 config-6.12 里根本没有的
-        #      内核符号（NET_DSA_BCM_SF2 / NET_DSA_LOOP / ARM64_AMU_EXTN /
-        #      ARM64_TLB_RANGE …），全是 (NEW)。
+        #   2) 请求的 kmod 会通过 KCONFIG 行带进一批 config-6.12 里没有的内核
+        #      符号（NET_DSA_BCM_SF2 / ARM64_AMU_EXTN / ARM64_TLB_RANGE …），
+        #      全是 (NEW)。历史上开 ALL_KMODS 时最严重，全量模式因此已移除。
         #   3) conf --syncconfig 遇到 (NEW) 符号会提示，取完默认值后打
         #      "* Restart config..."，然后 exit 1 **并且不落盘**。
         #      证据：三次尝试 .config 的 mtime 全程都是 1796213118，一秒没动。
@@ -555,7 +529,7 @@ jobs:
           # -k：全量编 kmod 时上游个别包的依赖声明本身就有问题——例如
           # kmod-usb-gadget-fs 的 g_ffs.ko 引用了 kmod-usb-gadget-eth 的
           # u_ether.ko，却没声明这个依赖。一个包挂掉不该把另外几百个也带走，
-          # 否则 all-kmods 永远编不完。真正的门禁放在下一步「收集产物」：
+          # 否则一个包的依赖声明问题就能把整批带走。真正的门禁在下一步「收集产物」：
           # 请求的包必须真的产出，产不出来才报错。
           make -k -j$(nproc) "$t/compile" V=s 2>&1 | tee -a "$LOG"
           r=${PIPESTATUS[0]}
@@ -645,29 +619,26 @@ jobs:
         fi
 
         # 逐个核对请求的包：要么产出了，要么固件里本来就有（那就不需要补装）。
-        if [ "${{ steps.rel.outputs.mode }}" = "requested" ]; then
-          miss=0
-          for p in ${{ steps.rel.outputs.packages }}; do
-            found=0
-            for f in "$DEST"/*.apk "$DEST"/*.ipk; do
-              [ -f "$f" ] || continue
-              if [ "$(pkgname "$(basename "$f")")" = "$p" ]; then found=1; break; fi
-            done
-            if [ "$found" -eq 1 ]; then
-              echo "  ✓ $p 需要补装"
-            elif [ -f /tmp/fw-names.txt ] && grep -qxF "$p" /tmp/fw-names.txt; then
-              echo "  · $p 固件里已有，无需补装"
-            else
-              echo "::error::$p 既没产出、也不在固件清单里"
-              miss=$((miss+1))
-            fi
+        miss=0
+        for p in ${{ steps.rel.outputs.packages }}; do
+          found=0
+          for f in "$DEST"/*.apk "$DEST"/*.ipk; do
+            [ -f "$f" ] || continue
+            if [ "$(pkgname "$(basename "$f")")" = "$p" ]; then found=1; break; fi
           done
-          if [ "$miss" -gt 0 ]; then
-            echo "::error::$miss 个请求的包没解决"
-            exit 1
+          if [ "$found" -eq 1 ]; then
+            echo "  ✓ $p 需要补装"
+          elif [ -f /tmp/fw-names.txt ] && grep -qxF "$p" /tmp/fw-names.txt; then
+            echo "  · $p 固件里已有，无需补装"
+          else
+            echo "::error::$p 既没产出、也不在固件清单里"
+            miss=$((miss+1))
           fi
+        done
+        if [ "$miss" -gt 0 ]; then
+          echo "::error::$miss 个请求的包没解决"
+          exit 1
         fi
-
     - name: 生成兼容性说明与安装脚本
       if: steps.collect.outputs.count != '0'
       env:
@@ -689,7 +660,7 @@ jobs:
           echo "内核 PATCHVER    : ${{ steps.kver.outputs.kernel }}"
           echo "配置基线          : ${{ steps.rel.outputs.config_src }}"
           echo "配置 SHA256      : $(sha256sum ../openwrt/.config | awk '{print $1}')"
-          echo "构建方式          : ${{ steps.rel.outputs.mode }}"
+          echo "请求的包          : ${{ steps.rel.outputs.packages }}"
           echo "包数量            : $(ls packages | wc -l)"
           echo "过滤              : 已剔除固件 manifest 里已有的包，只保留需要补装的"
           echo "构建时间(UTC)     : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -793,7 +764,7 @@ jobs:
           echo "| 源码 | \`${{ steps.rel.outputs.branch }}\` |"
           echo "| 内核 | \`${{ steps.kver.outputs.kernel }}\` |"
           echo "| 配置基线 | \`${{ steps.rel.outputs.config_src }}\` |"
-          echo "| 模式 | \`${{ steps.rel.outputs.mode }}\` |"
+          echo "| 请求的包 | \`${{ steps.rel.outputs.packages }}\` |"
           echo "| 包数量 | ${{ steps.collect.outputs.count }} |"
           echo "| 产物 | \`${{ steps.pack.outputs.name }}.tar.zst\` |"
         } >> "$GITHUB_STEP_SUMMARY"

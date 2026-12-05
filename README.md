@@ -166,8 +166,16 @@ sha256sum -c sha256sums.jz02v10      # 只验自己机型
 | `release_tag` | 要挂到哪个固件 Release，如 `MSM8916-v25.12.2-2026.11.06-V21` |
 | `source` | `auto`（默认，从 Release 说明里读）或手动指定分支/tag |
 | `device` | 取哪个机型的 `config.<机型>.config` 作基线，默认 `jz02v10` |
-| `packages` | 空格或逗号分隔的包名；填 `all-kmods` 表示全部内核模块（默认） |
+| `packages` | 空格或逗号分隔的包名，**默认 `kmod-fs-exfat`**；填 `all-kmods` 表示全部内核模块（很慢，见下方说明） |
 | `upload` | 是否把产物挂回该 Release |
+
+> **为什么默认不再用 `all-kmods`**：全量会把上千个 kmod 一起打开，编一次两小时起步，
+> 而最后用固件 manifest 过滤下来通常只剩几个，等于 99% 白编。更麻烦的是，非上游 target
+> 上有些包的依赖声明本身就有坑（例如 `kmod-usb-gadget-fs` 的 `g_ffs.ko` 引用了
+> `kmod-usb-gadget-eth` 的 `u_ether.ko` 却没声明），只有两个包同时被打开时才会暴露。
+> 所以默认改成「只编你要的那几个」；`all-kmods` 保留作冒烟/兜底，构建时用 `make -k`
+> 继续编，个别包失败只记进「失败清单」不中断。
+
 
 流程：
 

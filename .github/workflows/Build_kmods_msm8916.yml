@@ -263,8 +263,23 @@ jobs:
           [ -n "$PICK" ] || PICK="$TARGET_KP"
         fi
         echo "KERNEL_PATCHVER=$PICK" >> "$GITHUB_ENV"
+        # 完整内核版本：PATCHVER 只是 6.12，实际补丁级别写在 kernel-6.12 里
+        # （LINUX_VERSION-6.12 = .103）。tar 名要带完整版本，否则跨 patchlevel
+        # 的产物只能靠时间戳区分，肉眼看不出来。
+        FULL="$PICK"
+        for kv in "target/linux/generic/kernel-$PICK" "include/kernel-$PICK"; do
+          [ -f "$kv" ] || continue
+          PATCH=$(sed -n "s/^LINUX_VERSION-$PICK *= *//p" "$kv" | tr -d "[:space:]")
+          [ -n "$PATCH" ] || continue
+          case "$PATCH" in
+            .*) FULL="$PICK$PATCH" ;;
+            *)  FULL="$PATCH" ;;
+          esac
+          break
+        done
         echo "kernel=$PICK" >> "$GITHUB_OUTPUT"
-        echo "✓ 内核 $PICK"
+        echo "kver_full=$FULL" >> "$GITHUB_OUTPUT"
+        echo "✓ 内核 $PICK（完整 $FULL）"
 
     - name: Load custom DIY_P1_SH
       run: |
@@ -658,6 +673,7 @@ jobs:
           echo "对应固件 Release : $TAG"
           echo "源码分支/tag     : ${{ steps.rel.outputs.branch }}"
           echo "内核 PATCHVER    : ${{ steps.kver.outputs.kernel }}"
+          echo "内核完整版本      : ${{ steps.kver.outputs.kver_full }}"
           echo "配置基线          : ${{ steps.rel.outputs.config_src }}"
           echo "配置 SHA256      : $(sha256sum ../openwrt/.config | awk '{print $1}')"
           echo "请求的包          : ${{ steps.rel.outputs.packages }}"
@@ -712,7 +728,7 @@ jobs:
       if: steps.collect.outputs.count != '0'
       id: pack
       run: |
-        PREFIX="kmods-${{ steps.rel.outputs.safe_branch }}-${{ inputs.device }}-${{ steps.kver.outputs.kernel }}"
+        PREFIX="kmods-${{ steps.rel.outputs.safe_branch }}-${{ inputs.device }}-${{ steps.kver.outputs.kver_full }}"
         NAME="$PREFIX-$(date +%Y%m%d-%H%M)"
         echo "name=$NAME" >> "$GITHUB_OUTPUT"
         echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
@@ -762,7 +778,7 @@ jobs:
           echo "| --- | --- |"
           echo "| 目标 Release | \`${{ inputs.release_tag }}\` |"
           echo "| 源码 | \`${{ steps.rel.outputs.branch }}\` |"
-          echo "| 内核 | \`${{ steps.kver.outputs.kernel }}\` |"
+          echo "| 内核 | \`${{ steps.kver.outputs.kver_full }}\` |"
           echo "| 配置基线 | \`${{ steps.rel.outputs.config_src }}\` |"
           echo "| 请求的包 | \`${{ steps.rel.outputs.packages }}\` |"
           echo "| 包数量 | ${{ steps.collect.outputs.count }} |"

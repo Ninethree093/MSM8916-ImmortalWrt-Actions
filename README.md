@@ -166,15 +166,22 @@ sha256sum -c sha256sums.jz02v10      # 只验自己机型
 | `release_tag` | 要挂到哪个固件 Release，如 `MSM8916-v25.12.2-2026.11.06-V21` |
 | `source` | `auto`（默认，从 Release 说明里读）或手动指定分支/tag |
 | `device` | 取哪个机型的 `config.<机型>.config` 作基线，默认 `jz02v10` |
-| `packages` | 空格或逗号分隔的包名，**默认 `kmod-fs-exfat`**；填 `all-kmods` 表示全部内核模块（很慢，见下方说明） |
+| `packages` | 空格或逗号分隔的包名，**默认 `kmod-fs-exfat`**；一次可以填多个，如 `kmod-fs-exfat,kmod-usb-net-rtl8152` |
 | `upload` | 是否把产物挂回该 Release |
 
-> **为什么默认不再用 `all-kmods`**：全量会把上千个 kmod 一起打开，编一次两小时起步，
-> 而最后用固件 manifest 过滤下来通常只剩几个，等于 99% 白编。更麻烦的是，非上游 target
-> 上有些包的依赖声明本身就有坑（例如 `kmod-usb-gadget-fs` 的 `g_ffs.ko` 引用了
-> `kmod-usb-gadget-eth` 的 `u_ether.ko` 却没声明），只有两个包同时被打开时才会暴露。
-> 所以默认改成「只编你要的那几个」；`all-kmods` 保留作冒烟/兜底，构建时用 `make -k`
-> 继续编，个别包失败只记进「失败清单」不中断。
+> **不支持「全量编译」**：早期提供过 `all-kmods`（开 `CONFIG_ALL_KMODS` 把上千个 kmod
+> 一起打开），已经移除，原因有两条：
+>
+> 1. **太慢且几乎全白编**：一次两小时起步，而产物最后要用固件 manifest 过滤掉固件里
+>    已有的包，实测上千个只剩几个。
+> 2. **非上游 target 上会撞上游自己的坑**：`msm89xx` 的 `config-6.12` 只覆盖固件实际用到
+>    的那批 kmod，全量打开会引入大量目标配置里没有的内核符号；更直接的是有些包的依赖
+>    声明本身就不全——例如 `kmod-usb-gadget-fs` 的 `g_ffs.ko` 引用了
+>    `kmod-usb-gadget-eth` 的 `u_ether.ko`，却没在 `DEPENDS` 里声明，只有两个包同时被
+>    打开时才会暴露成 `missing dependencies ... u_ether.ko`。
+>
+> 所以现在**只接受明确的包名**，填 `all-kmods` 会被直接拦下并报错。要长期带着某个模块，
+> 更好的做法是把它写进 `config/base.config` 重编固件（见「已知限制」）。
 
 
 流程：

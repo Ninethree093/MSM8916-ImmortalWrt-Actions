@@ -59,9 +59,9 @@ on:
           - sp970v11
           - sp970v10
       packages:
-        description: ' ← 要编的包，空格或逗号分隔；填 all-kmods 表示全部内核模块'
+        description: ' ← 要编的包，空格或逗号分隔（如 kmod-fs-exfat）。all-kmods = 全量，很慢且可能撞上游打包坑'
         required: true
-        default: all-kmods
+        default: kmod-fs-exfat
         type: string
       upload:
         description: ' ← 是否把产物挂到该 Release'

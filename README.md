@@ -220,7 +220,27 @@ sh install.sh        # 自动判断 apk / opkg
 
 ## 支持机型
 
-`jz02v10` `ufi001c` `ufi001b` `ufi103s` `qrzl903` `w001` `ufi003` `uz801` `mf32` `mf601` `wf2` `sp970v11` `sp970v10`
+13 个机型只对应 **8 份 DTS**：UFI001C 系列 5 个型号共用 `msm8916-thwc-ufi001c`，SP970 的 V10 / V11 共用 `msm8916-gexing-sp970`，其余各自独立。
+
+下表由 `scripts/device-table.sh` 从 `scripts/msm89xx/target/linux/msm89xx/image/msm8916.mk` 生成，**不要手改**——手改会和设备定义对不上，`Check_repo` 会直接报错。加机型时先改 `msm8916.mk`，再跑 `scripts/device-table.sh --write-readme` 同步这张表。
+
+<!-- device-table:begin -->
+| 机型 | 厂商 | 型号 | 设备树 | 说明 |
+| --- | --- | --- | --- | --- |
+| `ufi001c` | Zhihe | OpenStick UFI001C | `msm8916-thwc-ufi001c` | 与 `ufi103s`、`qrzl903`、`w001`、`ufi003` 共用同一份 dts |
+| `ufi001b` | Zhihe | OpenStick UFI001B | `msm8916-thwc-ufi001b` | 独立设备树 |
+| `ufi103s` | Zhihe | OpenStick UFI103S | `msm8916-thwc-ufi001c` | 复用 `openstick-ufi001c` 的设备树 |
+| `qrzl903` | Zhihe | OpenStick QRZL903 | `msm8916-thwc-ufi001c` | 复用 `openstick-ufi001c` 的设备树 |
+| `w001` | Zhihe | OpenStick W001 | `msm8916-thwc-ufi001c` | 复用 `openstick-ufi001c` 的设备树 |
+| `ufi003` | Zhihe | OpenStick UFI003 | `msm8916-thwc-ufi001c` | 复用 `openstick-ufi001c` 的设备树 |
+| `uz801` | YiMing | OpenStick UZ801 | `msm8916-yiming-uz801v3` | 独立设备树 |
+| `mf32` | XinXun | OpenStick MF32 | `msm8916-ufi-mf32` | 独立设备树 |
+| `mf601` | BenTeng | OpenStick MF601 | `msm8916-ufi-mf601` | 独立设备树 |
+| `wf2` | XinXun | OpenStick WF2 | `msm8916-xinxun-wf2` | 独立设备树 |
+| `jz02v10` | Zhihe | OpenStick JZ02V10 | `msm8916-thwc-jz02v10` | 独立设备树 |
+| `sp970v11` | GeXing | OpenStick SP970V11 | `msm8916-gexing-sp970` | 与 `sp970v10` 共用同一份 dts |
+| `sp970v10` | GeXing | OpenStick SP970V10 | `msm8916-gexing-sp970` | 与 `sp970v11` 共用同一份 dts |
+<!-- device-table:end -->
 
 ## 配置文件结构
 

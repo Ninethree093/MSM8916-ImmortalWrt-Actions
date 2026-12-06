@@ -1,0 +1,96 @@
+name: Check_repo
+
+# push / PR 时的秒级自检。不编固件，只查「会不会因为配置漂移导致两小时后才炸」。
+#
+# 为什么需要：
+#   固件工作流只能手动触发，一次 1.5~2 小时。机型文件、工作流下拉、README 表
+#   三者不同步时，错误要等到构建里才暴露（甚至只暴露成「某个机型没产物」）。
+#   这里用几秒钟把这类问题提前挡掉。
+
+on:
+  push:
+    branches:
+      - immortalwrt
+  pull_request:
+    branches:
+      - immortalwrt
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-repo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: 机型表一致性
+      run: |
+        chmod +x scripts/device-table.sh
+        scripts/device-table.sh --check
+
+    - name: 脚本语法
+      run: |
+        fail=0
+        for f in scripts/*.sh diy-part1.sh diy-part2.sh check-patches.sh; do
+          [ -f "$f" ] || continue
+          if sh -n "$f" 2>/tmp/err; then
+            echo "  ✓ $f"
+          else
+            echo "::error file=$f::语法错误"
+            cat /tmp/err
+            fail=1
+          fi
+        done
+        [ "$fail" -eq 0 ] || exit 1
+
+    - name: 工作流 YAML 可解析
+      run: |
+        python3 -m pip install --quiet pyyaml
+        python3 - <<'PY'
+        import glob
+        import sys
+        import yaml
+
+        bad = 0
+        for p in sorted(glob.glob('.github/workflows/*.yml')):
+            try:
+                d = yaml.safe_load(open(p, encoding='utf-8'))
+            except Exception as e:
+                print('::error file=%s::YAML 解析失败: %s' % (p, e))
+                bad += 1
+                continue
+            if not isinstance(d, dict) or 'jobs' not in d:
+                print('::error file=%s::缺少 jobs 段' % p)
+                bad += 1
+                continue
+            n = len(d['jobs'])
+            print('  ✓ %s（%d 个 job）' % (p, n))
+        sys.exit(1 if bad else 0)
+        PY
+
+    - name: kmods 默认值可用性
+      run: |
+        # packages 默认值必须是明确包名；all-kmods 已在 refactor/drop-all-kmods 里移除，
+        # 填了会被工作流自己的输入校验拦下，这里提前提醒。
+        v=$(python3 - <<'PY'
+        import re
+        t = open('.github/workflows/Build_kmods_msm8916.yml', encoding='utf-8').read()
+        m = re.search(r'^\s+packages:\s*$.*?^\s+default:\s*(\S+)\s*$', t, re.S | re.M)
+        print(m.group(1) if m else '')
+        PY
+        )
+        echo "kmods 默认 packages = ${v:-（未设置）}"
+        case " $v " in
+          *" all-kmods "*|"  ")
+            echo "::error::packages 默认值不合法（all-kmods 已移除，且不能为空）"
+            exit 1 ;;
+        esac

@@ -413,6 +413,35 @@ jobs:
        ccache -o sloppiness=file_stat_matches,include_file_ctime,include_file_mtime,time_macros,pch_defines
        ccache -p | grep -E "max_size|cache_dir"
 
+       # 工具链缓存的 key 要带「源码提交号 + 配置指纹」：
+       # 源码一更新就必须换 key，否则旧 stamp 会让 make 跳过编译，
+       # 产出和源码对不上的固件（这种错误在设备上才暴露，很难查）。
+       SRC_SHA=$(git -C /mnt/openwrt rev-parse HEAD 2>/dev/null || echo nosrc)
+       CFG_HASH=$(sha256sum "$GITHUB_WORKSPACE/config/base.config" | cut -c1-16)
+       echo "SRC_SHA=$SRC_SHA" >> "$GITHUB_ENV"
+       echo "CFG_HASH=$CFG_HASH" >> "$GITHUB_ENV"
+       echo "✓ 源码 ${SRC_SHA:0:12} 配置指纹 $CFG_HASH"
+
+    # 主机工具与交叉工具链是 13 个机型完全共用的（只有最后打镜像才分机型），
+    # 所以一份缓存能被所有 job 复用。kmods 构建实测这一步要 32 分钟，
+    # 缓存命中后 make 看到 stamp 齐全会直接跳过。
+    #
+    # 只缓存 host / toolchain 两层，不含 build_dir/target-*：
+    # 后者体积太大（GB 级），13 个 job 各下一遍不划算，等单 job 合并构建再上。
+    - name: Cache 工具链与主机工具
+      uses: actions/cache@v5
+      with:
+        path: |
+          /mnt/openwrt/staging_dir/host
+          /mnt/openwrt/staging_dir/hostpkg
+          /mnt/openwrt/staging_dir/toolchain-*
+          /mnt/openwrt/build_dir/host
+          /mnt/openwrt/build_dir/hostpkg
+          /mnt/openwrt/build_dir/toolchain-*
+        key: owtoolchain-${{ env.CACHE_BRANCH }}-${{ env.SRC_SHA }}-${{ env.CFG_HASH }}
+        restore-keys: |
+          owtoolchain-${{ env.CACHE_BRANCH }}-${{ env.SRC_SHA }}-
+
     - name: 查看 openwrt 目录并校验配置
       run: |
         ls -la openwrt/ | head -30
@@ -469,6 +498,8 @@ jobs:
         echo "===== ccache BEFORE ====="
         ccache --show-stats
 
+
+        T0=$(date +%s)
         echo -e "$(nproc) thread compile"
 
         set +e
@@ -488,11 +519,44 @@ jobs:
           echo "✅ 并行编译成功"
         fi
 
+
+        T1=$(date +%s)
+        D=$(( T1 - T0 ))
+        echo "===== ccache AFTER ====="
+        ccache --show-stats | head -20
+        {
+          echo ""
+          echo "### make 耗时"
+          echo ""
+          echo "| 机型 | 并行编译耗时 |"
+          echo "| --- | --- |"
+          printf "| `%s` | %d 分 %d 秒 |\n" "${{ matrix.device }}" $(( D / 60 )) $(( D % 60 ))
+        } >> "$GITHUB_STEP_SUMMARY"
+
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
       shell: bash
+
+    - name: 构建体积统计
+      if: (!cancelled())
+      run: |
+        {
+          echo "### 构建体积（决定下一步能缓存多少）"
+          echo ""
+          echo "| 目录 | 大小 |"
+          echo "| --- | --- |"
+          for rel in staging_dir/host staging_dir/hostpkg staging_dir/toolchain-* \
+                     build_dir/host build_dir/hostpkg build_dir/toolchain-* \
+                     build_dir/target-* staging_dir/target-* bin; do
+            for x in /mnt/openwrt/$rel; do
+              [ -e "$x" ] || continue
+              printf "| `%s` | %s |\n" "${x#/mnt/openwrt/}" "$(du -sh "$x" 2>/dev/null | cut -f1)"
+            done
+          done
+        } >> "$GITHUB_STEP_SUMMARY"
+        du -sh /mnt/openwrt/staging_dir /mnt/openwrt/build_dir 2>/dev/null || true
 
     - name: df -hT
       if: (!cancelled())

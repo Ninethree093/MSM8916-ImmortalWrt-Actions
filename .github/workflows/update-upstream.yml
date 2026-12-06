@@ -322,8 +322,8 @@ jobs:
         git config user.name  "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
         git add .github/workflows/*.yml
-        git commit -m "chore(source): 跟随上游更新 source 下拉的稳定版 tag
-
-由 Update_upstream_source 自动生成。只动 inputs.source.options，
-不改任何构建逻辑。新分支不会自动加入（内核版本可能与 target 不兼容）。"
+        # 用两个 -m，别写成多行字符串 —— 续行顶格会把 YAML 块标量截断
+        git commit \
+          -m "chore(source): 跟随上游更新 source 下拉的稳定版 tag" \
+          -m "由 Update_upstream_source 自动生成。只动 inputs.source.options，不改任何构建逻辑。新分支不会自动加入（内核版本可能与 target 不兼容）。"
         git push

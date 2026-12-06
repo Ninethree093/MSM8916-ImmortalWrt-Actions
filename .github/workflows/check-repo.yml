@@ -40,13 +40,18 @@ jobs:
     - name: 脚本语法
       run: |
         fail=0
+        err="${RUNNER_TEMP:-/tmp}/shlint.$$"
         for f in scripts/*.sh diy-part1.sh diy-part2.sh check-patches.sh; do
           [ -f "$f" ] || continue
-          if sh -n "$f" 2>/tmp/err; then
-            echo "  ✓ $f"
+          # 按 shebang 选解释器。check-patches.sh 是 bash 脚本，
+          # 拿 sh -n（dash）去解析会误报 'Syntax error: "(" unexpected'。
+          interp=sh
+          head -n 1 "$f" | grep -q bash && interp=bash
+          if "$interp" -n "$f" 2>"$err"; then
+            echo "  ✓ $f（$interp）"
           else
-            echo "::error file=$f::语法错误"
-            cat /tmp/err
+            echo "::error file=$f::语法错误（$interp -n）"
+            cat "$err"
             fail=1
           fi
         done

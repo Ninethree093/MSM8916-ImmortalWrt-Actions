@@ -202,13 +202,18 @@ if args and args[0] == '--write-readme':
     table = render_markdown(rows)
     if not os.path.exists(README):
         die('找不到 README.md')
-    txt = open(README, encoding='utf-8').read()
-    i, j = txt.find(BEGIN), txt.find(END)
+    # 必须按原文件的换行符写回：README 是 CRLF，用默认文本模式写会整文件变 LF，
+    # 在 git 里就是一次「每一行都改了」的假 diff。
+    raw = open(README, 'rb').read().decode('utf-8')
+    nl = '\r\n' if '\r\n' in raw else '\n'
+    i, j = raw.find(BEGIN), raw.find(END)
     if i < 0 or j < 0:
         die('README.md 里找不到标记块 %s / %s' % (BEGIN, END))
-    new = txt[:i + len(BEGIN)] + '\n' + table + '\n' + txt[j:]
-    open(README, 'w', encoding='utf-8', newline='').write(new)
-    print('已更新 README.md 的机型表（%d 个机型）' % len(rows))
+    body = table.replace('\n', nl)
+    new = raw[:i + len(BEGIN)] + nl + body + nl + raw[j:]
+    open(README, 'wb').write(new.encode('utf-8'))
+    print('已更新 README.md 的机型表（%d 个机型，换行符 %s）'
+          % (len(rows), 'CRLF' if nl == '\r\n' else 'LF'))
     sys.exit(0)
 
 if args and args[0] == '--check':

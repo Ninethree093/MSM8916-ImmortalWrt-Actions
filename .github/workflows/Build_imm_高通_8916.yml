@@ -700,9 +700,21 @@ jobs:
           echo ""
           echo "### 本次机型（$(echo $DEVS | wc -w) 个）"
           echo ""
-          echo '```'
-          echo "$DEVS"
-          echo '```'
+          if [ -f scripts/device-table.sh ]; then
+            # 机型表由 scripts/device-table.sh 从 msm8916.mk 解析（厂商 / 型号 / 继承关系），
+            # 解析不出来就退回 —，不让 Release 说明生成失败。
+            echo "| 机型 | 厂商 | 型号 |"
+            echo "| --- | --- | --- |"
+            for d in $DEVS; do
+              v=$(sh scripts/device-table.sh --get "$d" vendor 2>/dev/null || true)
+              m=$(sh scripts/device-table.sh --get "$d" model 2>/dev/null || true)
+              echo "| \`$d\` | ${v:-—} | ${m:-—} |"
+            done
+          else
+            echo '```'
+            echo "$DEVS"
+            echo '```'
+          fi
           echo ""
           echo "固件文件名里带机型，例如 \`...-openstick-jz02v10-squashfs-sysupgrade.bin\`，"
           echo "按文件名排序同一机型的会挨在一起。"

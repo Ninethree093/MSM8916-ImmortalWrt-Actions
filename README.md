@@ -28,6 +28,10 @@
 | `Build_imm_高通_8916.yml` | 编译 msm8916 固件的 13 个机型矩阵，自动发布 Release（标签 `MSM8916-<分支>-<日期>-V<构建号>`），手动触发（已去掉定时） |
 | `Build_kmods_msm8916.yml` | **单独编译 kmod / 额外软件包**，产物挂到指定的固件 Release 上（见后文） |
 | `Build_bootloader_msm8916.yml` | 编译 lk2nd / lk1st 引导（`aboot.bin`、`lk2nd.img`），产物名 `msm8916-bootloader` |
+| `Check_repo.yml` | **push / PR 自动跑**，几秒钟完成：机型表一致性、脚本语法、工作流 YAML、kmods 默认值 |
+| `Update_upstream_source.yml` | 每周一探测上游新 tag，把两个构建工作流的 `source` 下拉对齐（默认只报告，勾 `apply` 才提交） |
+
+前三个要手动触发；后两个是自动的，`Check_repo` 负责「别等到两小时后才炸」，`Update_upstream_source` 负责「上游发新 patch 版时别漏改第二处」。
 
 固件构建分两段：
 

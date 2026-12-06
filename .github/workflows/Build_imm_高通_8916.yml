@@ -56,6 +56,14 @@ on:
         required: false
         default: false
         type: boolean
+      runner:
+        description: ' ← 构建机架构：arm = 原生 arm64（默认），x86 = 兜底'
+        required: false
+        default: arm
+        type: choice
+        options:
+          - arm
+          - x86
 
 
 env:
@@ -124,7 +132,10 @@ jobs:
 
   build:
     needs: setup
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner == 'x86' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    # arm64 runner 是原生 arm64：OpenWrt 是交叉编译（x86 上也是原生跑交叉编译器，
+    # 没有 QEMU），所以换 arm 不会像 Debian rootfs 那样有数量级提升，
+    # 主要是省掉跨架构的那点损耗。真慢的话切回 x86 就行，一条下拉。
     # 正常一次全量编译 1.5~2 小时；失败回退到 -j8 V=s 会更久，给到 5h50m（GitHub 上限 6h）
     timeout-minutes: 350
     permissions:
@@ -391,9 +402,9 @@ jobs:
       uses: actions/cache@v5
       with:
         path: /mnt/openwrt/.ccache
-        key: ccache-msm8916-${{ env.CACHE_BRANCH }}-${{ github.run_id }}
+        key: ccache-msm8916-${{ env.CACHE_BRANCH }}-${{ runner.arch }}-${{ github.run_id }}
         restore-keys: |
-          ccache-msm8916-${{ env.CACHE_BRANCH }}-
+          ccache-msm8916-${{ env.CACHE_BRANCH }}-${{ runner.arch }}-
           ccache-msm8916-
 
     - name: Setup ccache
@@ -428,6 +439,9 @@ jobs:
     #
     # 只缓存 host / toolchain 两层，不含 build_dir/target-*：
     # 后者体积太大（GB 级），13 个 job 各下一遍不划算，等单 job 合并构建再上。
+    # key 里必须带 runner.arch：x86 上编出的 staging_dir/toolchain-* 是 x86_64 的
+    # 宿主机二进制，restore 到 arm64 上会让整个工具链变成「能跑但架构不对」的垃圾，
+    # 报错五花八门（Exec format error / 找不到 crt1.o）。两种架构各存一份。
     - name: Cache 工具链与主机工具
       uses: actions/cache@v5
       with:
@@ -438,9 +452,9 @@ jobs:
           /mnt/openwrt/build_dir/host
           /mnt/openwrt/build_dir/hostpkg
           /mnt/openwrt/build_dir/toolchain-*
-        key: owtoolchain-${{ env.CACHE_BRANCH }}-${{ env.SRC_SHA }}-${{ env.CFG_HASH }}
+        key: owtoolchain-${{ env.CACHE_BRANCH }}-${{ runner.arch }}-${{ env.SRC_SHA }}-${{ env.CFG_HASH }}
         restore-keys: |
-          owtoolchain-${{ env.CACHE_BRANCH }}-${{ env.SRC_SHA }}-
+          owtoolchain-${{ env.CACHE_BRANCH }}-${{ runner.arch }}-${{ env.SRC_SHA }}-
 
     - name: 查看 openwrt 目录并校验配置
       run: |

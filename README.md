@@ -58,7 +58,12 @@ publish job      等全部机型结束，汇总所有产物 → 生成全量 sha
 
 - **触发方式**：只有手动（Actions → Run workflow）和 `repository_dispatch`，**已去掉定时任务**
 - **机型**：另一个下拉 `device`，`all` = 全部 13 个，否则只编选中的那个
-- 没有任何自定义输入项：分支/tag 只能从下拉里选，内核也自动跟随源码
+- **构建机**：`runner` 下拉，`arm`（默认，`ubuntu-24.04-arm` 原生 arm64）/ `x86`（`ubuntu-24.04` 兜底）
+- 分支/tag 只能从下拉里选，内核自动跟随源码
+
+> **换 arm64 runner 不会更快**，这点和 Debian/Ubuntu 那套镜像不一样：那边 `mmdebstrap` 在 x86 上要 QEMU 模拟 arm64，换原生 arm64 是数量级差别；而 OpenWrt 是交叉编译，x86 runner 上跑的就是 x86_64 的交叉编译器，**没有模拟开销**。所以 arm 只是省掉跨架构那点损耗，实测差异在个位数百分比内。
+>
+> 两种架构的缓存 key 里都带了 `runner.arch`，各存一份。x86 编出的 `staging_dir/toolchain-*` 是 x86_64 宿主机二进制，restore 到 arm64 上会让工具链变成「能跑但架构不对」，报错五花八门（`Exec format error`、找不到 `crt1.o`）。
 
 **只有稳定版 tag 才会显示正式版号**（`25.12.2`）；选分支编出来是 `25.12-SNAPSHOT`。
 

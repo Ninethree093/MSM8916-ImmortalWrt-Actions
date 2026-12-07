@@ -104,24 +104,34 @@ AUTO_BUILD=0      # 0=只报告，1=上游发新版时自动开编
 
 ### 时间都花在哪
 
-实测（4 核 ARM runner，全部 13 机型）。四次构建对应四种缓存状态：
+实测（4 核 ARM runner，全部 13 机型）。五次构建，对应五种缓存状态：
 
-| 阶段 | `#4` 旧方案<br>全冷 | `#9` 两段式<br>全冷 | `#8` 两段式<br>工具链命中 | `#10` 两段式<br>IB 命中 |
-| --- | --- | --- | --- | --- |
-| 准备（checkout → feeds → defconfig） | 3 min | 2.7 min | 3.5 min | — |
-| `make download` | 7.8 min | 6.3 min | 0.5 min | — |
-| `make -j$(nproc)`（编包 + 产 IB tarball） | 68 min | **47 min** | **34 min** | — |
-| build job 小计 | 82 min | **58.6 min** | **40.5 min** | ~2 min（连源码都不 clone） |
-| image job ×13（并行） | — | **2.5 min** | **2 min** | 2 min |
-| publish | 0.5 min | 3.8 min | 4.5 min | 3.8 min |
-| **合计墙钟** | **85 min** | **65 min** | **47.5 min** | **9 min** |
+| 阶段 | `#4` 旧方案<br>全冷 | `#9` 两段式<br>全冷 | `#8` 工具链<br>命中 | `#10` IB 命中<br>优化前 | `#11` IB 命中<br>优化后 |
+| --- | --- | --- | --- | --- | --- |
+| 准备（checkout → feeds → defconfig） | 3 min | 2.7 min | 3.5 min | — | — |
+| `make download` | 7.8 min | 6.3 min | 0.5 min | — | — |
+| `make -j$(nproc)`（编包 + 产 IB tarball） | 68 min | **47 min** | **34 min** | — | — |
+| build job 小计 | 82 min | **58.6 min** | **40.5 min** | 2.3 min | **0.4 min** |
+| image job ×13（并行） | — | **2.5 min** | **2 min** | 2.5 min | 2.3 min |
+| publish | 0.5 min | 3.8 min | 4.5 min | 4.2 min | **1.3 min** |
+| **合计墙钟** | **85 min** | **65 min** | **47.5 min** | **9 min 07 s** | **4 min 15 s** |
 
 `make image` 单个只要 **46~49 秒**（13 个并行，墙钟 2 分半），全程零编译 ——
 这就是两段式要买的东西：把「编译」从 13 次降到 1 次。
 
 冷启动那 47 分钟没有捷径 —— 434 个包在 4 核上就是这么久（工具链 2.2 GB 要重编）。
-真正决定「日常用起来快不快」的是 IB 命中：源码 tag 没变、配置没改，整条链 **9 分 07 秒**
-出全 13 个机型（`#10` 实测：build 2 分 16 秒，其中 22 个步骤全 skipped，连源码都不 clone）。
+真正决定「日常用起来快不快」的是 IB 命中：源码 tag 没变、配置没改，整条链
+**4 分 15 秒**出全 13 个机型（`#11` 实测：build **23 秒**、33 个步骤全 skipped，
+publish **40 秒**传完 3.23 GB）。
+
+从 `#10` 到 `#11` 省下的 4 分 52 秒来自两处，都不是算法改进，只是「别做无用功」：
+
+- **build 23 秒**（原 2 分 16 秒）：把 IB 缓存 restore 提到 Checkout 之后，
+  拿到 `cache-hit` 就把「释放磁盘 48 s / 装 apt 依赖 56 s / 编 mkbootimg / 装 python 工具」
+  全部 `if` 掉 —— 这些只有编译才需要。
+- **publish 40 秒**（原 4 分 10 秒）：`ncipollo/release-action` 逐个串行上传，
+  改成 `gh release create` 建空壳 + `xargs -P 6` 并发 `gh release upload`，
+  3.23 GB 从 13 MB/s 提到 80 MB/s。
 
 **冷启动只付一次，而且只付在一个分支上**。`actions/cache` 的缓存绑定分支，
 非默认分支建的缓存默认分支看不见 —— 所以重构验证期的所有缓存（`owtoolchain` 2.2 GB、
@@ -142,6 +152,44 @@ AUTO_BUILD=0      # 0=只报告，1=上游发新版时自动开编
 > image 阶段恒定 123~134 秒、里面零编译。它走的是「debootstrap 装上游预编译 deb」，
 > 本项目没有上游二进制源可装（msm89xx 上游 `releases/*/targets/msm89xx/msm8916/packages` 是 404），
 > 所以走 ImageBuilder 这条等价路径。
+
+### 什么时候还会冷启动
+
+缓存不是万能的。下面这张表是「改什么会让哪几份缓存失效」，按代价从高到低：
+
+| 触发条件 | 失效的缓存 | 代价 |
+| --- | --- | --- |
+| **上游发新版**（`v25.12.2` → `v25.12.3`） | 全部（key 里带 `source`） | **65 min，无法避免** |
+| 改 `config/base.config` 或 `config/devices/*.config` | IB + 工具链 + dl 三份 | 65 min |
+| 改 `scripts/files-8916/**`（固件覆盖层） | 只有 IB | 47 min（工具链/dl 还命中） |
+| 改 `scripts/msm89xx/**`（驱动、补丁、镜像规则） | 只有 IB | 47 min |
+| 改 `scripts/build-config.sh` / `prepare-files.sh` / `diy-part*.sh` | 只有 IB | 47 min |
+| 换 runner 架构（arm ↔ x86） | 全部（key 里带 `runner.arch`） | 65 min |
+| 7 天没构建 | 全部被 GitHub 删掉 | 65 min，**已由 `keepalive` 兜住** |
+| 缓存超 10 GB 被 LRU 淘汰 | 随机某一份 | 看淘汰的是哪份 |
+| 在 PR / 功能分支上跑 | 无 | **0** —— 默认分支的缓存全仓库可见 |
+| 改 README / docs | 无（不在 `hashFiles` 里） | 0 |
+| 重跑同一次构建 | 无 | 0 |
+
+三条值得记住的：
+
+**一、唯一不可避免的是上游发新版。** 新版本的包和内核都要重编，`source` 变了
+key 就全变。按 immortalwrt 的稳定版节奏，这是几周一次，一次 65 分钟。
+
+**二、改配置最贵。** `config/base.config` 同时是 IB、工具链、dl 三份缓存的
+key 依据 —— 加一个包、删一个包，三份全废，直接回到 65 分钟。所以调整包清单
+要攒着一起改，别一次改一个包试一次。
+
+**三、分支完全不影响。** key 里的 `branch` 是 `openwrt-25.12`（tag 映射的
+源码分支），不是 git 分支；而 `actions/cache` 的可见性规则是「默认分支的缓存
+对所有分支可见」。所以在 PR 上跑、在功能分支上跑，只要配置没动，一样是
+9 分钟量级 —— 不需要每次改代码都重付冷编。
+
+> 第七条那个「7 天过期」是真实存在的坑：`actions/cache` 会删掉 **7 天内
+> 未被访问**的条目，而这个工作流只在发新版时触发。没有 `keepalive` 的话，
+> 两个版本之间隔超过 7 天，缓存就没了 —— 而且症状是 `cache miss`，
+> 日志里和第一次跑长得一模一样，根本看不出是「缓存过期」还是「缓存没命中」。
+> `keepalive` job 每 3 天 restore 一次刷新访问时间，不编译、不发布。
 
 ### 四份缓存
 

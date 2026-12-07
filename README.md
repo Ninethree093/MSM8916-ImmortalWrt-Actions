@@ -3,7 +3,7 @@
 用 GitHub Actions 给 **高通 msm8916（OpenStick 系列 4G 棒子）** 编译 ImmortalWrt 固件的独立项目。
 
 - 13 个机型，可单选一个或全编
-- 源码可选 immortalwrt 的**分支**（跟随上游更新）或**稳定版 tag**（出正式版号）
+- **只构建最新稳定版**：自动跟到 25.12 系列最新的 patch tag，内核锁定为该 tag 自带的内核
 - 产物自动发布到 Releases，附完整包清单与校验和
 - **刷机后可以单独编译 kmod 补装**，产物挂回同一个 Release（见「单独编译内核模块」）
 - 25.12 / v25.12.x 已**实机验证可启动**；master 已编译通过（内核 6.18）
@@ -18,20 +18,20 @@
 
 因为是独立仓库，这几点和以前不同：
 
-- **没有 “Sync fork” 按钮**，不会被上游误覆盖。要跟随 immortalwrt 上游更新，改编译时的 `source` 下拉就行。
+- **没有 “Sync fork” 按钮**，不会被上游误覆盖。要跟随 immortalwrt 上游更新，改 `config/upstream.conf` 里的 `SERIES` 就行。
 - **提 PR 直接指向本仓库**，不会再默认提交到上游。
 - **许可证义务不因脱离 fork 而变**：自有文件沿用一路继承下来的 GPL-3.0（见文末「许可证」），上游署名保留在「致谢」一节。
 ## 工作流
 
 | 工作流 | 作用 |
 | --- | --- |
-| `Build_imm_高通_8916.yml` | 编译 msm8916 固件的 13 个机型矩阵，自动发布 Release（标签 `MSM8916-<分支>-<日期>-V<构建号>`），手动触发（已去掉定时） |
+| `Build_imm_高通_8916.yml` | 编译 msm8916 固件的 13 个机型矩阵，自动发布 Release（标签 `MSM8916-<tag>-<日期>-V<构建号>`），手动 / `repository_dispatch` 触发 |
 | `Build_kmods_msm8916.yml` | **单独编译 kmod / 额外软件包**，产物挂到指定的固件 Release 上（见后文） |
 | `Build_bootloader_msm8916.yml` | 编译 lk2nd / lk1st 引导（`aboot.bin`、`lk2nd.img`），产物名 `msm8916-bootloader` |
-| `Check_repo.yml` | **push / PR 自动跑**，几秒钟完成：机型表一致性、脚本语法、工作流 YAML、kmods 默认值 |
-| `Update_upstream_source.yml` | 每周一探测上游新 tag，把两个构建工作流的 `source` 下拉对齐（默认只报告，勾 `apply` 才提交） |
+| `Check_repo.yml` | **push / PR 自动跑**，几秒钟完成：机型表一致性、脚本语法、工作流 YAML、版本配置、kmods 默认值 |
+| `Watch_upstream.yml` | 每周一探测上游：报告最新稳定版、这个 tag 构建过没有、内核和 target 兼不兼容；`AUTO_BUILD=1` 时可自动开编 |
 
-前三个要手动触发；后两个是自动的，`Check_repo` 负责「别等到两小时后才炸」，`Update_upstream_source` 负责「上游发新 patch 版时别漏改第二处」。
+前三个要手动触发；后两个是自动的，`Check_repo` 负责「别等到两小时后才炸」，`Watch_upstream` 负责「上游发了新版别漏编」。
 
 固件构建分两段：
 
@@ -44,57 +44,96 @@ publish job      等全部机型结束，汇总所有产物 → 生成全量 sha
 之所以拆成两段：以前 13 个 job 各自调 release-action 往同一个 tag 里塞文件，能不能全传上去看运气；而 `config.buildinfo`、`sha256sums` 这类文件名不带机型，只能靠「非 jz02v10 机型直接删掉」来避开覆盖，代价是全机型发布时校验和只覆盖了 jz02v10。现在元数据统一加机型后缀保留，校验和由 publish 一次性算全量。
 
 
-## 选择 immortalwrt 源码（分支 / 稳定版二合一）
+## 源码版本：只跟最新稳定版
 
-源码来自 <https://github.com/immortalwrt/immortalwrt>，运行时只用一个下拉框选，不用改代码：
+版本策略只有一个开关 —— `config/upstream.conf`：
 
-| 下拉项 | 说明 |
+```ini
+SERIES=25.12      # 只构建这个稳定版系列
+AUTO_BUILD=0      # 0=只报告，1=上游发新版时自动开编
+```
+
+`setup` job 用 `git ls-remote` 取该系列下最大的 patch tag（`v25.12.0/1/2` → `v25.12.2`），
+全流程钉在这一个**不可变 tag** 上，13 个机型 job 共用同一个版本。
+
+| 场景 | 要做什么 |
 | --- | --- |
-| `openwrt-25.12` | 25.12 分支，跟随上游更新（默认） |
-| `master` | 开发分支，内核随上游变化（当前 6.18） |
-| `v25.12.2` `v25.12.1` `v25.12.0` | 25.12 稳定版 tag，编出来是正式版号 |
+| 上游发 `v25.12.3` | 什么都不用做，`auto` 自动跟到 25.12.3 |
+| 上游发新系列 `v26.03.0` | 改 `SERIES=26.03`，并先确认 target 已适配新内核 |
+| 临时想编某个特定版本 | 触发时把 `source` 填成 `v25.12.1` 这样的具体 tag |
 
-> **24.10 系列已移除支持**：msm89xx target 在 24.10 的 6.6 内核下会被 `defconfig` 整体裁掉（`.config` 里没有 `CONFIG_TARGET_msm89xx=y`）。即使通过 API 传 `openwrt-24.10` 也会在第一步被拦下并给出提示。
+`source` 输入默认是 `auto`（**字符串，不再是下拉**）。填了具体值就用那个值，仍会校验上游确实有这个 ref。
 
-- **触发方式**：只有手动（Actions → Run workflow）和 `repository_dispatch`，**已去掉定时任务**
-- **机型**：另一个下拉 `device`，`all` = 全部 13 个，否则只编选中的那个
+> **为什么把下拉去掉了**：分支会漂移 —— `openwrt-25.12` 上游一有提交，缓存 key 就变，每次都是冷启动。
+> tag 不可变，同一个 tag 反复跑缓存必命中。这是「稳定高效」的前提，不是为了少点两下。
+
+- **触发方式**：手动（Actions → Run workflow）、`repository_dispatch`、以及 `Watch_upstream` 在 `AUTO_BUILD=1` 时的自动触发
+- **机型**：下拉 `device`，`all` = 全部 13 个，否则只编选中的那个
 - **构建机**：`runner` 下拉，`arm`（默认，`ubuntu-24.04-arm` 原生 arm64）/ `x86`（`ubuntu-24.04` 兜底）
-- 分支/tag 只能从下拉里选，内核自动跟随源码
 
 > **换 arm64 runner 不会更快**，这点和 Debian/Ubuntu 那套镜像不一样：那边 `mmdebstrap` 在 x86 上要 QEMU 模拟 arm64，换原生 arm64 是数量级差别；而 OpenWrt 是交叉编译，x86 runner 上跑的就是 x86_64 的交叉编译器，**没有模拟开销**。所以 arm 只是省掉跨架构那点损耗，实测差异在个位数百分比内。
 >
 > 两种架构的缓存 key 里都带了 `runner.arch`，各存一份。x86 编出的 `staging_dir/toolchain-*` 是 x86_64 宿主机二进制，restore 到 arm64 上会让工具链变成「能跑但架构不对」，报错五花八门（`Exec format error`、找不到 `crt1.o`）。
 
-**只有稳定版 tag 才会显示正式版号**（`25.12.2`）；选分支编出来是 `25.12-SNAPSHOT`。
+**只有稳定版 tag 才会显示正式版号**（`25.12.2`）；手动填分支编出来是 `25.12-SNAPSHOT`。
 
-### 缓存复用
+### 时间都花在哪
 
-tag 会映射成对应分支来算缓存 key：`v25.12.2 → openwrt-25.12`。所以第一次编某个 tag 时，能直接复用同名分支的缓存。
+实测（4 核 ARM runner，13 个机型 job **并行**，墙钟时间 ≈ 最慢那个 job）：
 
-目前有两层缓存：
-
-| 缓存 | key 依据 | 省掉什么 |
+| 阶段 | 冷启动 | 缓存热 |
 | --- | --- | --- |
-| `ccache-msm8916-*` | 分支 + run_id（按前缀复用最近一份） | C 编译（host 工具 + 目标包） |
-| `owtoolchain-*` | 分支 + **源码提交号** + **base.config 指纹** | 主机工具与交叉工具链的整套构建 |
+| 准备（checkout → feeds → defconfig） | 3 min | 3 min |
+| `make download` | 7.8 min | 1.5 min |
+| `make -j4` | 45 min | ~28 min |
+| **合计** | **~56 min** | **~33 min** |
 
-`owtoolchain` 的 key 里必须带源码提交号和配置指纹：源码一更新或配置一改就得换 key，否则旧 stamp 会让 `make` 跳过编译，产出和源码对不上的固件——这种错要到设备上才暴露，很难查。
+13 个机型是并行的，墙钟时间不是 13 倍 —— 所以提速只能从「单个 job 的 56 分钟」里抠。
+抠不动的地方（`make -j4` 本身）就是 4 核 runner 的物理下限，换更大的机器才行。
 
-两层都只影响速度：缓存未命中就是正常全量编译，不会让构建失败。
+### 三层缓存
 
-> 实测（kmods 构建，含主机工具 → 工具链 → 内核）：这一步 32 分钟，占整轮 37 分钟的 86%，其余所有步骤加起来 5 分钟。所以工具链缓存是单点收益最大的一项。
+| 缓存 | key 依据 | 省掉什么 | 保留份数 |
+| --- | --- | --- | --- |
+| `dl-msm8916-*` | 分支 + tag + 配置指纹 | 下载源码包（7.8 → 1.5 min） | 1 |
+| `owtoolchain-*` | 分支 + tag + 配置指纹 | 主机工具 + 交叉工具链整套构建（~12 min） | 1 |
+| `ccache-msm8916-*` | 分支 + tag + run_id | C 编译 | 2 |
 
-### 内核自动跟随源码
+key 里必须带**源码 tag + 配置指纹**：源码一更新或配置一改就得换 key，否则旧 stamp 会让 `make`
+跳过编译，产出和源码对不上的固件 —— 这种错要到设备上才暴露，很难查。
 
-不再提供手动内核选项。克隆之后、打入 msm89xx target 之前，读源码自带的 `target/linux/generic/kernel-*`：
+`owtoolchain` 的 `restore-keys` **只回到同一个 tag**，不跨 tag 回退：跨 tag 恢复工具链有可能拿到
+过期 stamp，让 `make` 跳过本该重编的部分。上游发新 patch 版时多花 12 分钟冷编一次，比产出错固件划算。
 
-1. 源码里有 target 默认要求的 `7.3` → 用 7.3
-2. 没有 7.3 → 用源码自带的最新内核
-3. 一个都没有 → 回落 7.3，并在下一步报错
+仓库缓存配额只有 10 GB，三份缓存加起来约 8 GB，`cleanup` job 每次跑完按上表的份数裁剪。
+`ccache -M 5G`（不是 10G）也是这个原因 —— ccache 吃满会把 dl 和工具链挤掉。
+
+### 缓存为什么用 restore + save，而不是 actions/cache
+
+`actions/cache` 的自动保存在 post 步骤，条件是 `success()`。实测踩过：编译**成功了**，却死在后面的
+统计步骤上，于是 40 分钟编出来的工具链一份都没存下来，下一轮只能从零再编。
+
+现在拆成显式两步：
+
+- `actions/cache/restore@v5` —— 每个 job 都恢复
+- `actions/cache/save@v5` —— 挂 `always()`（失败也存）、`continue-on-error: true`（存缓存失败绝不能
+  带走编译成果）、并且**只让首个机型保存**（13 个 job 存同一个 key 等于把同一份东西上传 13 遍）
+
+### 内核：锁定源码自带，没有第二种结果
+
+不做任何独立的内核选择。克隆之后、打入 msm89xx target 之前，读源码自带的
+`target/linux/generic/kernel-*`：
+
+1. 源码自带 ∩ 覆盖层已适配（有 `config-<ver>`）里，正好等于 target 声明的版本 → 用它
+2. 否则取交集里最新的
+3. 交集为空 → **直接失败**，并打印「源码自带 / 覆盖层已适配 / target 要求」三份清单
+
+第 3 条是这次重构改的：以前是「一个都没有就回落 target 的版本，下一步再报错」，中间还可能悄悄
+换成别的内核。现在**要么用稳定版自带的内核，要么失败** —— 要换内核就换源码 tag，这是唯一保证。
 
 | 源码 | 自动选的内核 |
 | --- | --- |
-| `openwrt-25.12` / `v25.12.x` | 6.12 |
+| `v25.12.x` | 6.12 |
 | `master` | 6.18（随上游变化） |
 
 选定值写进 `KERNEL_PATCHVER`，由 `diy-part1.sh` 覆盖 target 里写死的 `KERNEL_PATCHVER:=7.3`。
@@ -103,9 +142,9 @@ tag 会映射成对应分支来算缓存 key：`v25.12.2 → openwrt-25.12`。�
 
 | 源码 | 内核 | 状态 |
 | --- | --- | --- |
-| `openwrt-25.12` / `v25.12.x` | 6.12 | ✅ 已编译并**实机启动成功**（jz02v10） |
+| `v25.12.x` | 6.12 | ✅ 已编译并**实机启动成功**（jz02v10） |
 | `master` | 6.18 | ✅ 已编译通过（2026-11-07），未实机验证 |
-| ~~`openwrt-24.10`~~ | 6.6 | ❌ 已移除：defconfig 会把 msm89xx target 裁掉 |
+| ~~`v24.10.x`~~ | 6.6 | ❌ 已移除：defconfig 会把 msm89xx target 裁掉 |
 
 内核版本对上只是必要条件，能不能编通还取决于 `scripts/msm89xx/target/linux/msm89xx/patches-<内核版本>/` 的补丁是否够用。25.12 这条路已经跑通并实机验证过。
 
@@ -272,6 +311,7 @@ sh install.sh        # 自动判断 apk / opkg
 config/
   base.config          13 个机型共用（约 345 KB）
   devices/<机型>.config 每个机型 8 行增量
+  upstream.conf        跟踪哪个稳定版系列 + 是否自动开编
 ```
 
 构建时用 `scripts/build-config.sh <机型> openwrt/.config` 把两份拼起来。拼接顺序不能反——kconfig 后出现的赋值覆盖先出现的，所以必须 base 在前、机型 delta 在后。
@@ -315,9 +355,10 @@ config/
 ## 目录说明
 
 ```
-.github/workflows/               三个 msm8916 工作流（固件 / kmod / bootloader）
+.github/workflows/               全部工作流（固件 / kmod / bootloader / 自检 / 上游监视）
 config/base.config               13 个机型共用的 .config
 config/devices/<机型>.config      每个机型 8 行增量
+config/upstream.conf             跟踪的稳定版系列（SERIES）+ 是否自动开编（AUTO_BUILD）
 diy-part1.sh                     打入 msm89xx target / package / toolchain，追加 feeds
 diy-part2.sh                     改默认 IP、主题、files-8916 覆盖、校验 fullcone 补丁
 check-patches.sh                 编译前 backports 补丁预检

@@ -575,19 +575,30 @@ jobs:
         D=$(( T1 - T0 ))
         echo "===== ccache AFTER ====="
         ccache --show-stats | head -20
+
+        # 统计只写 step summary，绝不能让它的失败带走整轮编译成果。
+        # 这里原来写的是 printf "| `%s` | %d 分 %d 秒 |\n"：双引号内的反引号是
+        # 命令替换，bash 会去执行 `%s` 这个命令（报 "fg: no job control"），
+        # 格式串随之错位，机型名被喂给 %d（报 "printf: jz02v10: invalid number"），
+        # printf 返回非 0，在 -e 下直接判失败 —— #2、#3 两次 40 多分钟的编译
+        # 都是编译成功之后、死在这三行统计上的。改单引号 + 失败隔离。
         {
           echo ""
           echo "### make 耗时"
           echo ""
           echo "| 机型 | 并行编译耗时 |"
           echo "| --- | --- |"
-          printf "| `%s` | %d 分 %d 秒 |\n" "${{ matrix.device }}" $(( D / 60 )) $(( D % 60 ))
-        } >> "$GITHUB_STEP_SUMMARY"
+          printf '| `%s` | %d 分 %d 秒 |\n' "${{ matrix.device }}" $(( D / 60 )) $(( D % 60 ))
+        } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
 
-        echo "status=success" >> $GITHUB_OUTPUT
-        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
-        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
-        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+        echo "status=success" >> "$GITHUB_OUTPUT"
+        # 同理：grep 无匹配时返回 1，pipefail + -e 下会直接中断
+        grep '^CONFIG_TARGET.*DEVICE.*=y' .config 2>/dev/null \
+          | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME || true
+        if [ -s DEVICE_NAME ]; then
+          echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> "$GITHUB_ENV"
+        fi
+        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
       shell: bash
 
     # 纯统计，绝不参与成败判定：continue-on-error + set +e + 结尾 exit 0 三重保险。

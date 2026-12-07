@@ -31,43 +31,14 @@ done
 # DbusSmsForwardCPlus（短信转发）
 git clone --depth 1 https://github.com/lkiuyu/DbusSmsForwardCPlus package/DbusSmsForwardCPlus
 
-# 北大源
-# 注意 files/ 只能用一次 cp -r：目标已存在时会变成 files/files-8916 嵌套，
-# 所以先删再拷，保证每次构建结果一致。
-rm -rf "$GITHUB_WORKSPACE/openwrt/files"
-cp -r "$GITHUB_WORKSPACE/scripts/files-8916" "$GITHUB_WORKSPACE/openwrt/files"
-ls -R "$GITHUB_WORKSPACE/openwrt/files"
-
-# 固件里的软件源按源码版本生成（原来写死 pku 镜像的 snapshots，从 tag 编出来也指向快照，不对）：
-#   v25.12.2      -> https://downloads.immortalwrt.org/releases/25.12.2
-#   openwrt-25.12 -> https://downloads.immortalwrt.org/releases/25.12-SNAPSHOT
-#   v24.10.6      -> https://downloads.immortalwrt.org/releases/24.10.6
-#   openwrt-24.10 -> https://downloads.immortalwrt.org/releases/24.10-SNAPSHOT
-#   master        -> https://downloads.immortalwrt.org/snapshots
-# 只写 aarch64_generic 的 5 个通用源：本 target（msm89xx/msm8916）上游没有发布，
-# releases/*/targets/msm89xx/msm8916/packages 是 404；而 armsr/armv8 的 target 源是给
-# armsr 设备的，其 kmod 装到 msm8916 上会直接坏，所以一律不写。
-case "${REPO_BRANCH:-master}" in
-v[0-9]*) VROOT="https://downloads.immortalwrt.org/releases/${REPO_BRANCH#v}" ;;
-openwrt-*) VROOT="https://downloads.immortalwrt.org/releases/${REPO_BRANCH#openwrt-}-SNAPSHOT" ;;
-*) VROOT="https://downloads.immortalwrt.org/snapshots" ;;
-esac
-echo "软件源根: $VROOT"
-FEED_LIST="base luci packages routing telephony"
-
-mkdir -p files/etc/apk/repositories.d
-{
-	echo "# 自动生成，跟随构建版本 ${REPO_BRANCH}；自定义源写 customfeeds.list"
-	for f in $FEED_LIST; do echo "$VROOT/packages/aarch64_generic/$f/packages.adb"; done
-} > files/etc/apk/repositories.d/distfeeds.list
-
-mkdir -p files/etc/opkg
-{
-	for f in $FEED_LIST; do echo "src/gz immortalwrt_$f $VROOT/packages/aarch64_generic/$f"; done
-} > files/etc/opkg/distfeeds.conf
-
-echo "--- distfeeds.list ---"; cat files/etc/apk/repositories.d/distfeeds.list
-echo "--- distfeeds.conf ---"; cat files/etc/opkg/distfeeds.conf
+# 固件覆盖层（files/）+ 软件源生成
+#
+# 逻辑抽到 scripts/prepare-files.sh：改用 ImageBuilder 出镜像之后，
+# 打镜像的 job 手里没有源码树、只有 IB 目录，而 IB 注入覆盖层的唯一方式
+# 是 `make image FILES=<目录>`。两处必须产出一模一样的 files/，所以不能各写一份。
+chmod +x "$GITHUB_WORKSPACE/scripts/prepare-files.sh"
+"$GITHUB_WORKSPACE/scripts/prepare-files.sh" "$GITHUB_WORKSPACE/openwrt/files"
+ls -R files
 
 
 # 压制 GCC 14 类型错误

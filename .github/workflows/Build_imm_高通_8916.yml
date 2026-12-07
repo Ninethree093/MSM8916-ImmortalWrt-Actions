@@ -1,33 +1,65 @@
 name: Build_imm_高通_8916
 
 # ══════════════════════════════════════════════════════════════════════════
-# 设计（2026-12 重构，参考 MSM8916-Linux-Actions 的分层思路）
+# 设计（2026-12 重构第三版：ImageBuilder 两段式）
 # ══════════════════════════════════════════════════════════════════════════
-# 目标：只构建「最新稳定版」immortalwrt，内核锁定为该稳定版自带的内核。
+# 目标：只构建「最新稳定版」immortalwrt，内核锁定为该稳定版自带的内核，
+#       并且让「没有源码变化」的重复构建落在 10 分钟量级。
 #
-# 【版本策略】唯一入口是 config/upstream.conf 里的 SERIES
-#   - setup 用 git ls-remote 取该系列下最大的 patch tag（如 v25.12.2）
-#   - 全流程只用这一个**不可变 tag**，缓存 key 因此跨 run 稳定
-#   - 不再有「分支 / 多个 tag」的手工下拉：分支会漂移，一漂移缓存全废
-#   - 需要临时编别的版本时，dispatch 把 source 填成具体 ref 即可（默认 auto）
+# 【为什么是两段式】
+#   参考项目 MSM8916-Linux-Actions 的实测：image 阶段恒定 123~134 秒、里面零编译，
+#   179 秒那次快是因为 kernel 阶段整段命中缓存被跳过。
+#   也就是说「快」的来源不是编译优化，而是**把编译产物整体缓存起来**。
 #
-# 【内核策略】不做任何独立选择
-#   - 源码 tag 自带哪个内核就用哪个（25.12 → 6.12，master → 6.18）
-#   - target 声明的版本源码里没有时，**直接失败**，绝不静默换成别的内核
-#   - 这是「内核始终等于稳定版内核」的唯一保证方式：换内核 = 换源码 tag
+#   本项目照抄不了它的做法：那边是 debootstrap 装上游预编译 deb，
+#   msm89xx 是自带 target，上游 releases/*/targets/msm89xx/msm8916/packages 是 404，
+#   没有二进制源可装；config/base.config 里有 434 个 CONFIG_PACKAGE_*=y 必须自己编。
 #
-# 【时间预算】4 核 ARM runner 实测
-#   冷启动 ≈ 56 min ：准备 3 + 下载 7.8 + 编译 45
-#   缓存热 ≈ 33 min ：准备 3 + 下载 1.5 + 编译 28
-#   所以缓存只做三件事，且都必须是「跨 run 复用」而不是每次写一份新的：
-#     dl（下载源）/ 工具链+host / ccache
+#   OpenWrt 世界里对应的东西是 ImageBuilder（IB）：
+#     - 编译一次，额外产出一个 openwrt-imagebuilder-*.tar.zst（实测 514 MB）
+#     - IB 里自带 bin/packages（全部 apk）+ 预编译内核 + 打镜像用的 host 工具
+#     - 之后 `make image PROFILE=DEVICE_<机型> PACKAGES=<显式清单> FILES=<覆盖层>`
+#       不编译，直接装包打镜像
+#
+#   注意 `PACKAGES=` 不是可选的，而且**不能用 CONFIG_PACKAGE_*=y 当包名**：
+#     - IB 自己的清单（DEFAULT_PACKAGES + profile）只有 40 个包，还含 7 个本项目
+#       故意没编的，照它打出来的固件少 370 个包 —— 那不是换个打法，是另一个固件
+#     - 而 config 里 437 个 CONFIG_PACKAGE_*=y 有 95 个根本不是包：
+#       dnsmasq_full_dhcp / ATH_DFS / TAR_ZSTD 是 Config.in 的编译选项，
+#       libcurl / libgcc / libbz2 在 apk 里叫 libcurl4 / libgcc1 / libbz2-1.0
+#     唯一权威的答案是代表机型的固件 manifest（411 个真实包名），
+#     再用 `-<包名>` 剔掉没编的。见 scripts/ib-packages.sh。
+#
+#   所以拆成：
+#     setup      解析版本 + 机型
+#     build   ×1 编包一次 → 产 IB tarball（缓存它，命中就一行不编）
+#     image  ×13 解包 IB → make image，每个 1~3 分钟，13 个并行
+#     publish ×1 汇总 + 全量 sha256sums + 发 Release
+#     cleanup ×1 清旧 run + 按份数裁剪缓存
+#
+# 【为什么不是「1 个 job 串行出 13 套固件」】
+#   试过这条路，被两处上游机制挡住：
+#     - 13 套固件要各自独立的 rootfs（每个机型的 modem/wcnss 固件不同），
+#       需要 CONFIG_TARGET_PER_DEVICE_ROOTFS，而它依赖 CONFIG_TARGET_MULTI_PROFILE，
+#       base.config 里 MULTI_PROFILE 是关的，打开会改掉 DEVICE_CHECK_PROFILE 的
+#       kconfig 符号名，13 个机型文件全要重写
+#     - 单 job 串行打 13 个 rootfs + 13 套镜像 ≈ 10~15 分钟，白扔并行
+#   IB 把这两件事都绕开了：机型差异由 profile 的 Target-Profile-Packages 表达，
+#   打镜像分发到 13 个 runner 上并行。
+#
+# 【时间预算】4 核 ARM runner
+#   冷启动（IB 未命中）≈ 56 min：准备 3 + 下载 7.8 + 编译 45 + 打 IB 包 2
+#   热启动（IB 命中）  ≈  8 min：准备 2 + 取 IB 1 + 13 镜像并行 2 + 发布 2
 #
 # 【缓存为什么用 restore + save 而不是 actions/cache】
 #   actions/cache 的自动保存在 post 步骤，条件是 success()。
 #   实测 #3：编译成功了，却死在后面的统计步骤上，于是 40 分钟编出来的
 #   工具链缓存一份都没存下来，#4 只能从零再编一遍。
-#   这里拆成 restore + save，save 挂 always()，并且只让「首个机型」存一份
-#   （13 个 job 存同一个 key 等于上传 13 遍）。
+#   这里拆成 restore + save，save 挂 always()，失败也照存。
+#
+# 【IB 缓存为什么不写 restore-keys】
+#   IB 里装着「某个源码 tag 编出来的内核和包」。跨 tag 复用 = 拿旧内核打新版本号，
+#   这种错误只会在设备上暴露。宁可换 tag 时冷编一次。
 # ══════════════════════════════════════════════════════════════════════════
 
 # Action 版本固定策略（2026-12 统一）：
@@ -41,8 +73,9 @@ name: Build_imm_高通_8916
 # 同一个工作流同时只允许一个运行：两次构建重叠时会抢同一个缓存 key，
 # 实测 2026-11-07 的三次构建里，两次和另一次重叠的都死在 runner 上（日志都没上传），
 # 独占那次正常。排队比并发安全。
+# group 带 ref_name：在分支上验证重构时不会和 main 上的正式构建互相排队。
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref_name }}
   cancel-in-progress: false
 
 on:
@@ -95,9 +128,6 @@ env:
   FEEDS_CONF: feeds.conf.default
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
-  UPLOAD_BIN_DIR: false
-  UPLOAD_FIRMWARE: true
-  UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
 
 jobs:
@@ -114,7 +144,6 @@ jobs:
       source: ${{ steps.v.outputs.source }}
       branch: ${{ steps.v.outputs.branch }}
       series: ${{ steps.v.outputs.series }}
-      kernel_hint: ${{ steps.v.outputs.kernel_hint }}
       devices: ${{ steps.d.outputs.devices }}
       list: ${{ steps.d.outputs.list }}
       leader: ${{ steps.d.outputs.leader }}
@@ -198,10 +227,6 @@ jobs:
           echo "source=$TAG"     >> "$GITHUB_OUTPUT"
           echo "branch=$BRANCH"  >> "$GITHUB_OUTPUT"
           echo "series=$SERIES"  >> "$GITHUB_OUTPUT"
-
-          # 只做「提示」，真正的内核版本在 build 里用源码树判定（要 clone 才能看）
-          echo "kernel_hint=$SERIES 系列自带的内核" >> "$GITHUB_OUTPUT"
-
           echo "✓ immortalwrt@$TAG（feeds/缓存按 $BRANCH 复用）"
 
       - name: 解析要编译的机型
@@ -261,855 +286,1127 @@ jobs:
             echo "| 稳定版系列 | \`${{ steps.v.outputs.series }}\` |"
             echo "| 机型数 | ${{ steps.d.outputs.count }} |"
             echo "| 机型 | \`${{ steps.d.outputs.list }}\` |"
-            echo "| 缓存保存者 | \`${{ steps.d.outputs.leader }}\` |"
             echo ""
+            echo "> 流程：先编一次包并产出 ImageBuilder，再由 ${{ steps.d.outputs.count }} 个 job 并行打镜像。"
             echo "> 内核版本由源码 tag 自带，构建时会打印实际使用的版本。"
           } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
 
-  # ── 构建：按机型并行 ──────────────────────────────────────────────────
-  # 保持 matrix 并行是刻意的：13 个机型的墙钟时间 ≈ 最慢那个 job，
-  # 而不是 13 倍。串行化（工具链 job -> 镜像 matrix）反而更慢，
-  # 因为要等工具链 job 跑完才轮到镜像 job。
+  # ── 第一段：编一次包，产出 ImageBuilder ────────────────────────────────
+  # 这个 job 是整条链路上唯一真正跑 make 的地方。
+  # 它做的镜像（代表机型 jz02v10）不发布，只当「make 确实能出固件」的自检；
+  # 真正的交付物是 openwrt-imagebuilder-*.tar.zst。
   build:
     needs: setup
     runs-on: ${{ inputs.runner == 'x86' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
-    # 正常一次全量编译 1.5~2 小时；失败回退到 -j1 续跑会更久，给到 5h30m（GitHub 上限 6h）
-    timeout-minutes: 330
+    # 冷编 45~55 分钟；失败回退到 -j1 续跑会更久，给到 5h（GitHub 上限 6h）
+    timeout-minutes: 300
     permissions:
-       contents: write
-       actions: write
+      contents: write
+      actions: write
     env:
       # 版本信息全部来自 setup，本 job 内不再解析
       REPO_BRANCH: ${{ needs.setup.outputs.source }}
       CACHE_BRANCH: ${{ needs.setup.outputs.branch }}
+      # IB tarball + 构建基底 .config 一起缓存，命中时连 clone 都不用做
+      IB_CACHE: ibcache
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # 秒级前置校验，放在最前面：覆盖层写错了不值得等一小时才发现
+      - name: 校验 files-8916 覆盖层
+        run: |
+          chmod +x ./scripts/check-files-overlay.sh
+          ./scripts/check-files-overlay.sh
+
+      - name: Show hardware info
+        run: |
+          chmod 755 ./scripts/show_hardware_info.sh
+          ./scripts/show_hardware_info.sh
+
+      - name: Free Disk Space (Ubuntu)
+        uses: insightsengineering/disk-space-reclaimer@v1.1.2
+        with:
+          android: false
+          dotnet: false
+          haskell: false
+          large-packages: false
+          swap-storage: false
+          docker-images: false
+          tools-cache: true
+
+      - name: Initialization environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # 依赖清单内置在仓库里（scripts/deps-ubuntu.txt），不再 curl 远程文件当包名执行
+          DEPS=$(grep -vE '^[[:space:]]*(#|$)' scripts/deps-ubuntu.txt | tr '\n' ' ')
+          echo "将安装 $(echo $DEPS | wc -w) 个依赖包"
+          sudo -E apt-get -y update
+          sudo -E apt-get -y install --no-install-recommends $DEPS
+
+      # msm89xx 的 boot.img 是 `aboot-img` 规则调的 mkbootimg 生成的（image/Makefile），
+      # 它不在 OpenWrt 的 host 工具里，只能单独装。IB 打镜像时同样需要它。
+      - name: Cache mkbootimg deb
+        uses: actions/cache@v5
+        with:
+          path: downloads/mkbootimg_34.0.5-12build1_all.deb
+          key: mkbootimg-34.0.5-12build1
+          restore-keys: |
+            mkbootimg-
+
+      - name: mkbootimg build
+        run: |
+          mkdir -p downloads
+          cd downloads
+
+          if [ ! -f mkbootimg_34.0.5-12build1_all.deb ]; then
+            echo "📥 mkbootimg deb not cached, downloading..."
+            wget https://github.com/xuxin1955/depend_ubuntu2204_openwrt/releases/download/ubuntu_26.04_LTS_mkbootimg/mkbootimg_34.0.5-12build1_all.deb
+          else
+            echo "✅ mkbootimg deb restored from cache"
+          fi
+
+          sudo dpkg -i mkbootimg_34.0.5-12build1_all.deb || true
+          sudo apt-get install -f -y
+
+          mkbootimg --help || true
+
+          MKBOOTIMG_PATH=$(which mkbootimg)
+          if [ -n "$MKBOOTIMG_PATH" ]; then
+            echo "✅ mkbootimg found at: $MKBOOTIMG_PATH"
+            file "$MKBOOTIMG_PATH"
+          else
+            echo "❌ mkbootimg not found in PATH!"
+          fi
+
+          sudo timedatectl set-timezone "$TZ"
+          sudo chmod 777 /mnt
+          df -hT
+
+      - name: Ensure Python build tools
+        run: |
+          python3 -m pip install --upgrade pip setuptools wheel
+          python3 -m pip install Unidecode
+
+      # ── 先取 ImageBuilder：命中就直接出 tarball，源码都不用 clone ────────
+      # key 里必须带 runner.arch：IB 里的 host 工具是宿主机二进制，
+      # x86 上打的包丢到 arm64 上跑会满屏 "Exec format error"。
+      # key 里带 hashFiles：配置改了（多开一个包、改了覆盖层、改了镜像规则）
+      # 就必须重编，否则 IB 里装的是旧包，固件内容和配置对不上。
+      # key 开头的 v2 是**缓存内容**的版本号，不是代码版本：
+      #   v1 = imagebuilder.tar.zst + build.config + meta.txt
+      #   v2 = 多一份 manifest.txt（image job 的包清单来源）
+      # 老缓存里没有 manifest.txt，不换 key 会命中它然后在 image 阶段挂掉。
+      # 以后再往 ibcache 里加文件，这里也要跟着升。
+      - name: 恢复 ImageBuilder 缓存
+        id: ib
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ibcache
+          key: ib-msm8916-v2-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config', 'scripts/build-config.sh', 'scripts/prepare-files.sh', 'scripts/files-8916/**', 'scripts/msm89xx/target/linux/msm89xx/image/**', 'scripts/msm89xx/target/linux/msm89xx/Makefile', 'scripts/msm89xx/package/**', 'diy-part1.sh', 'diy-part2.sh') }}
+
+      - name: 缓存命中 → 跳过编译
+        if: steps.ib.outputs.cache-hit == 'true'
+        run: |
+          echo "### ✅ ImageBuilder 缓存命中，本次不编译" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          ls -lh ibcache
+          [ -s ibcache/imagebuilder.tar.zst ] || { echo "::error::缓存的 IB tarball 是空的"; exit 1; }
+          [ -s ibcache/build.config ]        || { echo "::error::缓存的 build.config 是空的"; exit 1; }
+          echo "IB 包大小: $(du -h ibcache/imagebuilder.tar.zst | cut -f1)"
+          echo "基底配置行数: $(wc -l < ibcache/build.config)"
+
+      # ── 以下全部只在 IB 未命中时执行 ─────────────────────────────────────
+      - name: Clone source code
+        if: steps.ib.outputs.cache-hit != 'true'
+        working-directory: /mnt
+        run: |
+          df -hT $PWD
+          echo "克隆 $REPO_URL 版本 $REPO_BRANCH"
+          git clone $REPO_URL -b $REPO_BRANCH openwrt
+          ln -sf /mnt/openwrt $GITHUB_WORKSPACE/openwrt
+          echo "HEAD: $(git -C /mnt/openwrt rev-parse --short HEAD) ($(git -C /mnt/openwrt log -1 --format=%cd --date=short))"
+          echo "===== 源码最近更新 (最后 10 条) ====="
+          git -C /mnt/openwrt log -10 --oneline --no-merges
+
+      # 必须在 DIY_P1 之前：DIY_P1 会把 msm89xx target 的 target/linux/generic/kernel-* 拷进来，
+      # 之后就分不清哪些内核是源码原生的、哪些是 target 自带的。
+      #
+      # 内核版本 = 源码自带的内核，不做任何独立选择。这是「内核始终等于稳定版内核」
+      # 的唯一保证方式：要换内核就换源码 tag。
+      # 取法：target 声明的版本源码里有 → 用它；没有 → 取源码自带、且覆盖层有
+      # config-<ver> 支持的最新版；都不满足 → 直接失败，绝不静默换内核。
+      - name: 解析内核版本（锁定稳定版自带内核）
+        if: steps.ib.outputs.cache-hit != 'true'
+        id: kver
+        working-directory: /mnt/openwrt
+        run: |
+          set -eu
+          WS="$GITHUB_WORKSPACE/scripts/msm89xx/target/linux/msm89xx"
+          TARGET_KP=$(sed -n 's/^KERNEL_PATCHVER:= *//p' "$WS/Makefile" | tr -d ' \r')
+          echo "msm89xx target 默认要求: ${TARGET_KP:-unknown}"
+
+          AVAIL=$(ls target/linux/generic/kernel-* 2>/dev/null \
+                    | sed 's#.*/kernel-##' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tr '\n' ' ')
+          echo "源码 $REPO_BRANCH 自带的内核: ${AVAIL:-（无）}"
+
+          SUPPORTED=$(ls "$WS"/config-* 2>/dev/null \
+                        | sed 's#.*/config-##' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tr '\n' ' ')
+          echo "覆盖层已适配的内核: ${SUPPORTED:-（无）}"
+
+          PICK=""
+          # 1) target 声明的版本，源码自带且覆盖层适配 → 最优
+          case " $AVAIL " in
+          *" $TARGET_KP "*)
+            case " $SUPPORTED " in
+            *" $TARGET_KP "*) PICK="$TARGET_KP" ;;
+            esac
+            ;;
+          esac
+
+          # 2) 退而求其次：源码自带 ∩ 覆盖层适配 里最新的
+          if [ -z "$PICK" ]; then
+            for v in $(echo $AVAIL | tr ' ' '\n' | sort -Vr); do
+              case " $SUPPORTED " in
+              *" $v "*) PICK="$v"; break ;;
+              esac
+            done
+          fi
+
+          if [ -z "$PICK" ]; then
+            echo "::error::无法为源码 $REPO_BRANCH 选定内核。"
+            echo "::error::源码自带: ${AVAIL:-（无）}；覆盖层适配: ${SUPPORTED:-（无）}；target 要求: ${TARGET_KP:-（无）}"
+            echo "::error::需要先给 scripts/msm89xx/target/linux/msm89xx/ 补上对应内核的 config-<ver> 与 patches-<ver>。"
+            exit 1
+          fi
+
+          if [ "$PICK" != "$TARGET_KP" ]; then
+            echo "→ target 要求 $TARGET_KP，源码自带 $PICK，使用源码的 $PICK（= 该稳定版内核）"
+          else
+            echo "→ 使用 target 要求、源码自带的 $PICK"
+          fi
+
+          echo "KERNEL_PATCHVER=$PICK" >> "$GITHUB_ENV"
+          echo "KERNEL_PATCHVER=$PICK" >> "$GITHUB_OUTPUT"
+          echo "✓ 本次编译使用内核 $PICK（来自源码 $REPO_BRANCH，非手工指定）"
+
+      - name: Load custom DIY_P1_SH
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
+          chmod +x $DIY_P1_SH
+          cd openwrt
+          $GITHUB_WORKSPACE/$DIY_P1_SH
+
+      # 必须放在 DIY_P1 之后：msm89xx target 会把自己的 target/linux/generic/kernel-<ver> 拷进来，
+      # 内核版本元数据在 target/linux/generic/kernel-<ver>（新版）或 include/kernel-<ver>（旧版）
+      - name: 检查内核版本可用性
+        if: steps.ib.outputs.cache-hit != 'true'
+        working-directory: /mnt/openwrt
+        run: |
+          KP="${KERNEL_PATCHVER:-$(sed -n 's/^KERNEL_PATCHVER:= *//p' target/linux/msm89xx/Makefile)}"
+          echo "KERNEL_PATCHVER=$KP"
+          echo "代码树里可用的内核元数据："
+          { ls include/kernel-* target/linux/generic/kernel-* 2>/dev/null || true; } \
+            | grep -E 'kernel-[0-9]' | sed 's#.*/##; s/^/  - /' | sort -u
+          if [ -e "target/linux/generic/kernel-$KP" ] || [ -e "include/kernel-$KP" ]; then
+            echo "✅ 内核 $KP 的版本/哈希文件存在"
+          else
+            echo "::error::找不到 kernel-$KP 的版本/哈希文件，make 阶段会报 Missing kernel version。"
+            exit 1
+          fi
+
+      - name: Update feeds
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+
+          echo "📌 Local packages feed:"
+          git -C feeds/packages log -1 --format="%H %ci %s"
+
+          echo "📌 Actual remote of feeds/packages:"
+          git -C feeds/packages remote get-url origin
+
+          echo "📌 Remote HEAD actually used:"
+          git -C feeds/packages ls-remote origin HEAD || true
+
+      - name: Install feeds
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          cd openwrt
+          ./scripts/feeds install -a -f
+
+      - name: remove warning
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          chmod 755 $GITHUB_WORKSPACE/scripts/diy-part.sh
+          $GITHUB_WORKSPACE/scripts/diy-part.sh
+
+      # 这里是本次重构的核心配置改动：用 --image-builder 模式生成一份
+      # 「13 个机型的固件包全开 + 只选一个代表机型 + CONFIG_IB=y」的配置。
+      # 详细理由写在 scripts/build-config.sh 的头部注释里。
+      #
+      # 上游 golang-bootstrap 里的 go1.4 引导编译器不支持 arm64 宿主机：
+      #   BOOTSTRAP_GO_VALID_OS_ARCH 只有 linux/386、linux/amd64、linux/arm(32位)，
+      #   make 会直接 $(error) "go-bootstrap cannot be installed on linux/arm64"。
+      # 设 CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT 后，golang-bootstrap/Makefile 里
+      #   ifeq ($(BOOTSTRAP_ROOT_DIR),)  这一整段（下载 go1.4 + 架构检查）会被跳过，
+      #   直接用这份现成的 Go 编 host Go。
+      # 版本要求：Go 1.24 需要 >= 1.22.6 的引导，所以 Ubuntu 自带的 1.22.2 不够。
+      - name: 准备外部 Go 引导（仅 arm64 宿主机）
+        if: steps.ib.outputs.cache-hit != 'true' && runner.arch == 'ARM64'
+        run: |
+          VER=1.22.12
+          OK=0
+          for u in \
+            "https://go.dev/dl/go${VER}.linux-arm64.tar.gz" \
+            "https://golang.google.cn/dl/go${VER}.linux-arm64.tar.gz" \
+            "https://mirrors.ustc.edu.cn/golang/go${VER}.linux-arm64.tar.gz" \
+            "https://mirrors.nju.edu.cn/golang/go${VER}.linux-arm64.tar.gz"; do
+            echo "→ $u"
+            if curl -fsSL --retry 2 --connect-timeout 20 --max-time 600 "$u" | sudo tar -C /usr/local -xz; then
+              OK=1; break
+            fi
+            sudo rm -rf /usr/local/go
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "::error::四个源都没拿到 Go ${VER}（arm64），无法绕过 go1.4 引导"
+            exit 1
+          fi
+          /usr/local/go/bin/go version
+          echo "GO_BOOTSTRAP_ROOT=/usr/local/go" >> "$GITHUB_ENV"
+
+      - name: 生成 ImageBuilder 基底 .config
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-config.sh
+          scripts/build-config.sh --image-builder openwrt/.config
+          echo "--- 关键项 ---"
+          grep -E '^CONFIG_(IB|TARGET_PROFILE|TARGET_msm89xx_msm8916_DEVICE)' openwrt/.config
+          echo "--- 机型固件包数量 ---"
+          echo "  CONFIG_PACKAGE_qcom-msm8916-*: $(grep -c '^CONFIG_PACKAGE_qcom-msm8916-' openwrt/.config)"
+          echo "  CONFIG_DEFAULT_qcom-msm8916-*: $(grep -c '^CONFIG_DEFAULT_qcom-msm8916-' openwrt/.config)"
+          grep -q '^CONFIG_IB=y' openwrt/.config || { echo "::error::基底配置里没有 CONFIG_IB=y，不会产出 ImageBuilder"; exit 1; }
+          # arm64 宿主机用外部 Go 引导（见上一步）；x86 不设，保持上游默认的 go1.4 引导。
+          if [ -n "${GO_BOOTSTRAP_ROOT:-}" ]; then
+            sed -i '/^CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=/d' openwrt/.config
+            echo "CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=\"$GO_BOOTSTRAP_ROOT\"" >> openwrt/.config
+            echo "→ 外部 Go 引导: $GO_BOOTSTRAP_ROOT"
+          fi
+
+      - name: Load custom DIY_P2_SH
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          chmod +x $DIY_P2_SH
+          cd openwrt
+          $GITHUB_WORKSPACE/$DIY_P2_SH
+
+      # 放在 DIY_P2 之后：DIY_P2 会把 files-8916 覆盖层拷进 openwrt/files
+      - name: 校验固件覆盖层文件
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/check-files-overlay.sh
+          scripts/check-files-overlay.sh
+
+      # 上游 feeds/packages/lang/rust 会去下载预编译 LLVM，稳定版 commit 往往没有这份产物，
+      # 直接 curl 404 让整个 world 构建失败（#33 就是这么挂的）。当前配置不需要 rust，
+      # 这里把它置空；真需要 rust 时会告警并原样保留。
+      - name: 处理 rust host 编译
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/fix-rust-host.sh
+          scripts/fix-rust-host.sh openwrt
+
+      - name: SSH 调试有效时间6h! 连接后输入q 输入exit即可退出，自动继续后续编译流程
+        # 钉 sha：这个 action 会往 runner 里开 SSH，而 runner 持有 GITHUB_TOKEN 和
+        # contents: write，是整条链路里权限最高的第三方组件，不能让上游主干改代码就生效。
+        uses: WarpBuilds/action-debugger@34d2917fee828844b66d2097f65b1d9df6ce303d  # v2
+        if: ${{ steps.ib.outputs.cache-hit != 'true' && (inputs.ssh || contains(github.event.action, 'ssh')) }}
+
+      - name: make defconfig
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          cd openwrt
+          make defconfig V=s
+
+      # ── 三份缓存（只在 IB 未命中时才用得上）──────────────────────────────
+      # key 一律带「源码 tag + 配置指纹」：
+      #   源码一更新就必须换 key，否则旧 stamp 会让 make 跳过编译，
+      #   产出和源码对不上的固件（这种错误在设备上才暴露，很难查）。
+      # tag 不可变 → 同一个 tag 反复跑 key 不变 → 第 2 次起必命中。
+      - name: 恢复 ccache 缓存
+        if: steps.ib.outputs.cache-hit != 'true'
+        continue-on-error: true
+        id: cc
+        uses: actions/cache/restore@v5
+        with:
+          path: /mnt/openwrt/.ccache
+          # ccache 要持续累积，所以 key 带 run_id：每轮存一份新的，
+          # restore-keys 总能捞到上一轮那份。
+          key: ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+            ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
+
+      - name: Setup ccache
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /mnt/openwrt/.ccache
+          export CCACHE_DIR=/mnt/openwrt/.ccache
+          export CCACHE_BASEDIR=/mnt/openwrt
+          export CCACHE_NOHASHDIR=true
+          echo "CCACHE_DIR=/mnt/openwrt/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=/mnt/openwrt" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          # 3G：IB 缓存已经能整段跳过编译，ccache 只在「换 tag 冷编」时救一次急，
+          # 仓库缓存配额只有 10 GB，不能让它把 IB / dl / 工具链挤掉
+          ccache -M 3G
+          ccache -o compression=true
+          ccache -o compression_level=1
+          ccache -o inode_cache=false
+          ccache -o compiler_check=content
+          ccache -o sloppiness=file_stat_matches,include_file_ctime,include_file_mtime,time_macros,pch_defines
+          ccache -p | grep -E "max_size|cache_dir"
+
+      # 主机工具与交叉工具链跟机型无关，一份缓存够用。实测冷编要 10~15 分钟，
+      # 缓存命中后 make 看到 stamp 齐全会直接跳过。
+      # key 里必须带 runner.arch：x86 上编出的 staging_dir/toolchain-* 是 x86_64 的
+      # 宿主机二进制，restore 到 arm64 上会让整个工具链变成「能跑但架构不对」的垃圾，
+      # 报错五花八门（Exec format error / 找不到 crt1.o）。两种架构各存一份。
+      - name: 恢复工具链与主机工具缓存
+        if: steps.ib.outputs.cache-hit != 'true'
+        continue-on-error: true
+        id: owt
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            /mnt/openwrt/staging_dir/host
+            /mnt/openwrt/staging_dir/hostpkg
+            /mnt/openwrt/staging_dir/toolchain-*
+            /mnt/openwrt/build_dir/host
+            /mnt/openwrt/build_dir/hostpkg
+            /mnt/openwrt/build_dir/toolchain-*
+          key: owtoolchain-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config', 'scripts/msm89xx/toolchain/**', 'diy-part1.sh', 'diy-part2.sh') }}
+          restore-keys: |
+            owtoolchain-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+
+      # dl 是下载源缓存，只省下载时间（实测 7.8 分钟 → 1.5 分钟）。
+      # 下载物按哈希寻址，跨源码复用是安全的，所以 restore-keys 可以放宽到分支级。
+      - name: 恢复下载源缓存
+        if: steps.ib.outputs.cache-hit != 'true'
+        continue-on-error: true
+        id: dl
+        uses: actions/cache/restore@v5
+        with:
+          path: /mnt/openwrt/dl
+          key: dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config') }}
+          restore-keys: |
+            dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+            dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
+
+      - name: 查看 openwrt 目录并校验配置
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          ls -la openwrt/ | head -30
+          echo "--- openwrt/.config ---"
+          ls -lh openwrt/.config
+          echo "--- 目标 ---"
+          grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)=' openwrt/.config || true
+          if ! grep -q '^CONFIG_TARGET_msm89xx=y' openwrt/.config; then
+            echo "::error::defconfig 之后 .config 里没有 CONFIG_TARGET_msm89xx=y，说明源码 $REPO_BRANCH 与 msm89xx target 不匹配（目标被裁掉了）。"
+            exit 1
+          fi
+          if ! grep -q '^CONFIG_IB=y' openwrt/.config; then
+            echo "::error::defconfig 之后 CONFIG_IB 被关掉了，本次不会产出 ImageBuilder。"
+            exit 1
+          fi
+          echo "✅ .config 仍是 msm89xx 目标，且 CONFIG_IB=y"
+
+      - name: Download package
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          cd openwrt
+          df -h . || true
+          # -j16 而不是 -j$(nproc)：下载是网络 IO，不是 CPU，4 核用 -j4 会白白空转
+          # 不用 output=$(...) 全量捕获：包多时输出能到几十 MB，既占内存又把日志吞掉
+          make download -j16 -k > /tmp/dl.log 2>&1 || echo "::warning::make download 有失败项（下面只展示尾部，完整日志见 /tmp/dl.log）"
+          echo "===== download 日志尾部 ====="
+          tail -40 /tmp/dl.log || true
+          if grep -qiE "Hash verification failed|checksum mismatch" /tmp/dl.log; then
+            echo "::warning::检测到校验失败的包："
+            grep -iE "Hash verification failed|checksum mismatch" /tmp/dl.log | head -50
+          fi
+          df -h . || true
+        shell: bash
+
+      # 下载完立刻存，不等编译：编译失败时这份缓存也保住了。
+      # continue-on-error：存缓存失败（配额满 / key 已存在 / 网络抖）绝不能带走编译成果。
+      - name: 保存下载源缓存
+        if: always() && steps.ib.outputs.cache-hit != 'true' && steps.dl.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: /mnt/openwrt/dl
+          key: ${{ steps.dl.outputs.cache-primary-key }}
+
+      - name: 补丁应用预检
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          cd openwrt
+          bash $GITHUB_WORKSPACE/check-patches.sh
+
+      - name: make -j$(nproc)
+        if: steps.ib.outputs.cache-hit != 'true'
+        id: compile
+        run: |
+          cd openwrt
+
+          echo "===== ccache BEFORE ====="
+          ccache --show-stats
+
+          T0=$(date +%s)
+          echo -e "$(nproc) thread compile"
+
+          # tee 保留实时日志（出问题时 GitHub 页面上看得到），同时留一份给失败摘要用。
+          # PIPESTATUS[0] 才是 make 的退出码，直接看 $? 会被 tee 的结果骗到。
+          set +e
+          make -j$(nproc) 2>&1 | tee /tmp/build.log
+          BUILD_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          if [ $BUILD_EXIT -ne 0 ]; then
+            echo ""
+            echo "===== 失败摘要 ====="
+            grep -nE '^\s*\*\*\*|Error [0-9]+$|ERROR: ' /tmp/build.log 2>/dev/null | tail -40 || true
+            echo ""
+            echo "⚠️ 并行编译失败，用 -j1 续跑以拿到完整错误（已编好的部分不会重做）..."
+            set +e
+            make -j1 V=s
+            VERBOSE_EXIT=$?
+            set -e
+            [ $VERBOSE_EXIT -ne 0 ] && exit $VERBOSE_EXIT
+            echo "✅ 续跑编译成功"
+          else
+            echo "✅ 并行编译成功"
+          fi
+
+          T1=$(date +%s)
+          D=$(( T1 - T0 ))
+          echo "===== ccache AFTER ====="
+          ccache --show-stats | head -20
+
+          # 统计只写 step summary，绝不能让它的失败带走整轮编译成果。
+          # 这里原来写的是 printf "| `%s` | %d 分 %d 秒 |\n"：双引号内的反引号是
+          # 命令替换，bash 会去执行 `%s` 这个命令（报 "fg: no job control"），
+          # 格式串随之错位，机型名被喂给 %d（报 "printf: jz02v10: invalid number"），
+          # printf 返回非 0，在 -e 下直接判失败 —— #2、#3 两次 40 多分钟的编译
+          # 都是编译成功之后、死在这三行统计上的。改单引号 + 失败隔离。
+          {
+            echo ""
+            echo "### 编译耗时"
+            echo ""
+            echo "| 内容 | 耗时 |"
+            echo "| --- | --- |"
+            printf '| `编译 + 产 ImageBuilder` | %d 分 %d 秒 |\n' $(( D / 60 )) $(( D % 60 ))
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
+
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      # 纯统计，绝不参与成败判定：continue-on-error + set +e + 结尾 exit 0 三重保险。
+      # #2 就是被这一步带崩的 —— 路径写成了 /mnt/openwrt，而本仓库的 openwrt 就在工作目录下，
+      # 一个目录都不存在，du 最后返回 2，bash -e 直接判失败，前面 56 分钟的编译成果全丢。
+      - name: 构建体积统计与磁盘占用
+        if: (!cancelled()) && steps.ib.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          set +e
+          shopt -s nullglob
+          {
+            echo "### 构建体积（决定下一步能缓存多少）"
+            echo ""
+            echo "| 目录 | 大小 |"
+            echo "| --- | --- |"
+            for pat in openwrt/dl openwrt/.ccache \
+                       openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
+                       'openwrt/staging_dir/toolchain-*' \
+                       openwrt/build_dir/host openwrt/build_dir/hostpkg \
+                       'openwrt/build_dir/toolchain-*' 'openwrt/build_dir/target-*' \
+                       'openwrt/staging_dir/target-*' openwrt/bin; do
+              for x in $pat; do
+                [ -e "$x" ] || continue
+                # 大目录 du 可能跑几分钟，超时就记 ?，不让整步挂住
+                sz=$(timeout 90 du -sh "$x" 2>/dev/null | cut -f1)
+                printf '| `%s` | %s |\n' "$x" "${sz:-?}"
+              done
+            done
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null
+          echo "--- 汇总 ---"
+          timeout 180 du -sh openwrt/staging_dir openwrt/build_dir 2>/dev/null || true
+          df -hT / | tail -2 || true
+          df -hT || true
+          exit 0
+
+      # make 跑完之后，IB tarball 在 bin/targets/<board>/<sub>/ 下。
+      # 顺手把 defconfig 之后的 .config 一起收起来：image job 拿它改机型，
+      # 得到每个机型的 config.<机型>.config，供 Build_kmods 复现内核配置。
+      - name: 整理 ImageBuilder 产物
+        id: mkib
+        if: success() && steps.ib.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          mkdir -p "$IB_CACHE"
+          TARBALL=$(ls -1 openwrt/bin/targets/*/*/*imagebuilder*.tar.zst 2>/dev/null | head -1 || true)
+          if [ -z "$TARBALL" ]; then
+            echo "::error::make 成功了，但 bin/targets 下没有 imagebuilder tarball。"
+            echo "::error::CONFIG_IB=y 应该让 target/install 额外构建 target/imagebuilder；"
+            echo "::error::请检查 defconfig 后 .config 里的 CONFIG_IB 与 CONFIG_IB_STANDALONE。"
+            ls -R openwrt/bin/targets 2>/dev/null | head -60 || true
+            exit 1
+          fi
+          cp "$TARBALL" "$IB_CACHE/imagebuilder.tar.zst"
+          cp openwrt/.config "$IB_CACHE/build.config"
+          # 代表机型的固件 manifest —— image job 的包清单就是从这里来的。
+          # 不能拿 CONFIG_PACKAGE_*=y 当包名：437 个符号里 95 个不是包
+          # （dnsmasq_full_dhcp 这种编译选项、libcurl 这种 ABI 化前的旧名），
+          # 详见 scripts/ib-packages.sh 头部。manifest 才是「实际装了哪些包」的权威答案。
+          MAN=$(ls -1 openwrt/bin/targets/*/*/*.manifest 2>/dev/null | head -1 || true)
+          if [ -z "$MAN" ]; then
+            echo "::error::make 成功了，但 bin/targets 下没有固件 manifest。"
+            echo "::error::image job 靠它算包清单，没有它打出来的固件会缺包。"
+            ls -1 openwrt/bin/targets/*/*/ 2>/dev/null | head -40 || true
+            exit 1
+          fi
+          cp "$MAN" "$IB_CACHE/manifest.txt"
+          {
+            echo "source=$REPO_BRANCH"
+            echo "branch=$CACHE_BRANCH"
+            echo "kernel=${KERNEL_PATCHVER:-unknown}"
+            echo "arch=${{ runner.arch }}"
+            echo "run=${{ github.run_number }}"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$IB_CACHE/meta.txt"
+          ls -lh "$IB_CACHE"
+          echo "IB 包: $(basename "$TARBALL")  大小 $(du -h "$IB_CACHE/imagebuilder.tar.zst" | cut -f1)"
+          echo "manifest: $(basename "$MAN")  $(wc -l < "$MAN") 个包"
+          echo "status=ok" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 ImageBuilder
+        if: steps.mkib.outputs.status == 'ok' || steps.ib.outputs.cache-hit == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: imagebuilder
+          path: ibcache
+          if-no-files-found: error
+          retention-days: 3
+
+      # 放在最后、挂 always()：编译失败也要把工具链存下来。
+      # 这是本次重构最实在的一处修复 —— 以前用 actions/cache 的自动保存，
+      # 它的 post 步骤条件是 success()，#3 编译成功后死在统计步骤上，
+      # 40 分钟编出来的工具链一个字都没存，下次只能从零再来。
+      - name: 保存 ImageBuilder 缓存
+        if: always() && steps.mkib.outputs.status == 'ok'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ibcache
+          key: ${{ steps.ib.outputs.cache-primary-key }}
+
+      - name: 保存工具链缓存
+        if: always() && steps.ib.outputs.cache-hit != 'true' && steps.owt.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            /mnt/openwrt/staging_dir/host
+            /mnt/openwrt/staging_dir/hostpkg
+            /mnt/openwrt/staging_dir/toolchain-*
+            /mnt/openwrt/build_dir/host
+            /mnt/openwrt/build_dir/hostpkg
+            /mnt/openwrt/build_dir/toolchain-*
+          key: ${{ steps.owt.outputs.cache-primary-key }}
+
+      - name: 保存 ccache
+        if: always() && steps.ib.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: /mnt/openwrt/.ccache
+          key: ${{ steps.cc.outputs.cache-primary-key }}
+
+  # ── 第二段：13 个机型并行打镜像，全程不编译 ────────────────────────────
+  # 每个 job 只做四件事：解包 IB、铺覆盖层、make image、交产物。
+  # 实测单个 1~2 分钟（装 ~200 个包进 rootfs + 拼三个镜像文件）。
+  image:
+    needs: [setup, build]
+    if: needs.build.result == 'success'
+    # 必须和 build 同一个架构：IB 里的 host 工具是宿主机二进制
+    runs-on: ${{ inputs.runner == 'x86' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      REPO_BRANCH: ${{ needs.setup.outputs.source }}
     strategy:
       fail-fast: false
       matrix:
         device: ${{ fromJSON(needs.setup.outputs.devices) }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
 
-    - name: Checkout
-      uses: actions/checkout@v7
+      - name: Initialization environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          DEPS=$(grep -vE '^[[:space:]]*(#|$)' scripts/deps-ubuntu.txt | tr '\n' ' ')
+          echo "将安装 $(echo $DEPS | wc -w) 个依赖包"
+          sudo -E apt-get -y update
+          sudo -E apt-get -y install --no-install-recommends $DEPS
 
-    # 秒级前置校验，放在最前面：覆盖层写错了不值得等一小时才发现
-    - name: 校验 files-8916 覆盖层
-      run: |
-        chmod +x ./scripts/check-files-overlay.sh
-        ./scripts/check-files-overlay.sh
+      # boot.img 由 image/Makefile 的 aboot-img 规则调 mkbootimg 生成，
+      # 它不是 OpenWrt 的 host 工具，IB 里也没有，必须单独装。
+      - name: Cache mkbootimg deb
+        uses: actions/cache@v5
+        with:
+          path: downloads/mkbootimg_34.0.5-12build1_all.deb
+          key: mkbootimg-34.0.5-12build1
+          restore-keys: |
+            mkbootimg-
 
-    - name: Show hardware info
-      run: |
-        chmod 755 ./scripts/show_hardware_info.sh
-        ./scripts/show_hardware_info.sh
-
-    - name: Free Disk Space (Ubuntu)
-      uses: insightsengineering/disk-space-reclaimer@v1.1.2
-      with:
-        android: false
-        dotnet: false
-        haskell: false
-        large-packages: false
-        swap-storage: false
-        docker-images: false
-        tools-cache: true
-
-    - name: Initialization environment
-      env:
-        DEBIAN_FRONTEND: noninteractive
-      run: |
-        # 依赖清单内置在仓库里（scripts/deps-ubuntu.txt），不再 curl 远程文件当包名执行
-        DEPS=$(grep -vE '^[[:space:]]*(#|$)' scripts/deps-ubuntu.txt | tr '\n' ' ')
-        echo "将安装 $(echo $DEPS | wc -w) 个依赖包"
-        sudo -E apt-get -y update
-        sudo -E apt-get -y install --no-install-recommends $DEPS
-
-    - name: Cache mkbootimg deb
-      uses: actions/cache@v5
-      with:
-        path: downloads/mkbootimg_34.0.5-12build1_all.deb
-        key: mkbootimg-34.0.5-12build1
-        restore-keys: |
-          mkbootimg-
-
-    - name: mkbootimg build
-      run: |
-        mkdir -p downloads
-        cd downloads
-
-        if [ ! -f mkbootimg_34.0.5-12build1_all.deb ]; then
-          echo "📥 mkbootimg deb not cached, downloading..."
-          wget https://github.com/xuxin1955/depend_ubuntu2204_openwrt/releases/download/ubuntu_26.04_LTS_mkbootimg/mkbootimg_34.0.5-12build1_all.deb
-        else
-          echo "✅ mkbootimg deb restored from cache"
-        fi
-
-        sudo dpkg -i mkbootimg_34.0.5-12build1_all.deb || true
-        sudo apt-get install -f -y
-
-        mkbootimg --help || true
-
-        MKBOOTIMG_PATH=$(which mkbootimg)
-        if [ -n "$MKBOOTIMG_PATH" ]; then
-          echo "✅ mkbootimg found at: $MKBOOTIMG_PATH"
-          file "$MKBOOTIMG_PATH"
-        else
-          echo "❌ mkbootimg not found in PATH!"
-        fi
-
-        sudo timedatectl set-timezone "$TZ"
-        sudo chmod 777 /mnt
-        df -hT
-
-    - name: Ensure Python build tools
-      run: |
-        python3 -m pip install --upgrade pip setuptools wheel
-        python3 -m pip install Unidecode
-
-    - name: Clone source code
-      working-directory: /mnt
-      run: |
-        df -hT $PWD
-        echo "克隆 $REPO_URL 版本 $REPO_BRANCH"
-        git clone $REPO_URL -b $REPO_BRANCH openwrt
-        ln -sf /mnt/openwrt $GITHUB_WORKSPACE/openwrt
-        echo "HEAD: $(git -C /mnt/openwrt rev-parse --short HEAD) ($(git -C /mnt/openwrt log -1 --format=%cd --date=short))"
-        echo "===== 源码最近更新 (最后 10 条) ====="
-        git -C /mnt/openwrt log -10 --oneline --no-merges
-
-    # 必须在 DIY_P1 之前：DIY_P1 会把 msm89xx target 的 target/linux/generic/kernel-7.3 拷进来，
-    # 之后就分不清哪些内核是源码原生的、哪些是 target 自带的。
-    #
-    # 内核版本 = 源码自带的内核，不做任何独立选择。这是「内核始终等于稳定版内核」
-    # 的唯一保证方式：要换内核就换源码 tag。
-    # 取法：target 声明的版本源码里有 → 用它；没有 → 取源码自带、且覆盖层有
-    # config-<ver> 支持的最新版；都不满足 → 直接失败，绝不静默换内核。
-    - name: 解析内核版本（锁定稳定版自带内核）
-      id: kver
-      working-directory: /mnt/openwrt
-      run: |
-        set -eu
-        WS="$GITHUB_WORKSPACE/scripts/msm89xx/target/linux/msm89xx"
-        TARGET_KP=$(sed -n 's/^KERNEL_PATCHVER:= *//p' "$WS/Makefile" | tr -d ' \r')
-        echo "msm89xx target 默认要求: ${TARGET_KP:-unknown}"
-
-        AVAIL=$(ls target/linux/generic/kernel-* 2>/dev/null \
-                  | sed 's#.*/kernel-##' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tr '\n' ' ')
-        echo "源码 $REPO_BRANCH 自带的内核: ${AVAIL:-（无）}"
-
-        SUPPORTED=$(ls "$WS"/config-* 2>/dev/null \
-                      | sed 's#.*/config-##' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tr '\n' ' ')
-        echo "覆盖层已适配的内核: ${SUPPORTED:-（无）}"
-
-        PICK=""
-        # 1) target 声明的版本，源码自带且覆盖层适配 → 最优
-        case " $AVAIL " in
-        *" $TARGET_KP "*)
-          case " $SUPPORTED " in
-          *" $TARGET_KP "*) PICK="$TARGET_KP" ;;
-          esac
-          ;;
-        esac
-
-        # 2) 退而求其次：源码自带 ∩ 覆盖层适配 里最新的
-        if [ -z "$PICK" ]; then
-          for v in $(echo $AVAIL | tr ' ' '\n' | sort -Vr); do
-            case " $SUPPORTED " in
-            *" $v "*) PICK="$v"; break ;;
-            esac
-          done
-        fi
-
-        if [ -z "$PICK" ]; then
-          echo "::error::无法为源码 $REPO_BRANCH 选定内核。"
-          echo "::error::源码自带: ${AVAIL:-（无）}；覆盖层适配: ${SUPPORTED:-（无）}；target 要求: ${TARGET_KP:-（无）}"
-          echo "::error::需要先给 scripts/msm89xx/target/linux/msm89xx/ 补上对应内核的 config-<ver> 与 patches-<ver>。"
-          exit 1
-        fi
-
-        if [ "$PICK" != "$TARGET_KP" ]; then
-          echo "→ target 要求 $TARGET_KP，源码自带 $PICK，使用源码的 $PICK（= 该稳定版内核）"
-        else
-          echo "→ 使用 target 要求、源码自带的 $PICK"
-        fi
-
-        echo "KERNEL_PATCHVER=$PICK" >> "$GITHUB_ENV"
-        echo "KERNEL_PATCHVER=$PICK" >> "$GITHUB_OUTPUT"
-        echo "✓ 本次编译使用内核 $PICK（来自源码 $REPO_BRANCH，非手工指定）"
-
-    - name: Load custom DIY_P1_SH
-      run: |
-        [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
-        chmod +x $DIY_P1_SH
-        cd openwrt
-        $GITHUB_WORKSPACE/$DIY_P1_SH
-
-    # 必须放在 DIY_P1 之后：msm89xx target 会把自己的 target/linux/generic/kernel-<ver> 拷进来，
-    # 内核版本元数据在 target/linux/generic/kernel-<ver>（新版）或 include/kernel-<ver>（旧版）
-    - name: 检查内核版本可用性
-      working-directory: /mnt/openwrt
-      run: |
-        KP="${KERNEL_PATCHVER:-$(sed -n 's/^KERNEL_PATCHVER:= *//p' target/linux/msm89xx/Makefile)}"
-        echo "KERNEL_PATCHVER=$KP"
-        echo "代码树里可用的内核元数据："
-        { ls include/kernel-* target/linux/generic/kernel-* 2>/dev/null || true; } \
-          | grep -E 'kernel-[0-9]' | sed 's#.*/##; s/^/  - /' | sort -u
-        if [ -e "target/linux/generic/kernel-$KP" ] || [ -e "include/kernel-$KP" ]; then
-          echo "✅ 内核 $KP 的版本/哈希文件存在"
-        else
-          echo "::error::找不到 kernel-$KP 的版本/哈希文件，make 阶段会报 Missing kernel version。"
-          exit 1
-        fi
-
-    - name: Update feeds
-      run: |
-        cd openwrt
-        ./scripts/feeds update -a
-
-        echo "📌 Local packages feed:"
-        git -C feeds/packages log -1 --format="%H %ci %s"
-
-        echo "📌 Actual remote of feeds/packages:"
-        git -C feeds/packages remote get-url origin
-
-        echo "📌 Remote HEAD actually used:"
-        git -C feeds/packages ls-remote origin HEAD || true
-
-    - name: Install feeds
-      run: |
-        cd openwrt
-        ./scripts/feeds install -a -f
-
-    - name: remove warning
-      run: |
-        chmod 755 $GITHUB_WORKSPACE/scripts/diy-part.sh
-        $GITHUB_WORKSPACE/scripts/diy-part.sh
-
-    # 机型配置 = config/base.config（13 个机型共用）+ config/devices/<机型>.config（8 行增量）。
-    # 拼接顺序不能反：kconfig 后出现的赋值覆盖先出现的。
-    #
-    # 上游 golang-bootstrap 里的 go1.4 引导编译器不支持 arm64 宿主机：
-    #   BOOTSTRAP_GO_VALID_OS_ARCH 只有 linux/386、linux/amd64、linux/arm(32位)，
-    #   make 会直接 $(error) "go-bootstrap cannot be installed on linux/arm64"。
-    # 设 CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT 后，golang-bootstrap/Makefile 里
-    #   ifeq ($(BOOTSTRAP_ROOT_DIR),)  这一整段（下载 go1.4 + 架构检查）会被跳过，
-    #   直接用这份现成的 Go 编 host Go。
-    # 版本要求：Go 1.24 需要 >= 1.22.6 的引导，所以 Ubuntu 自带的 1.22.2 不够。
-    - name: 准备外部 Go 引导（仅 arm64 宿主机）
-      if: runner.arch == 'ARM64'
-      run: |
-        VER=1.22.12
-        OK=0
-        for u in \
-          "https://go.dev/dl/go${VER}.linux-arm64.tar.gz" \
-          "https://golang.google.cn/dl/go${VER}.linux-arm64.tar.gz" \
-          "https://mirrors.ustc.edu.cn/golang/go${VER}.linux-arm64.tar.gz" \
-          "https://mirrors.nju.edu.cn/golang/go${VER}.linux-arm64.tar.gz"; do
-          echo "→ $u"
-          if curl -fsSL --retry 2 --connect-timeout 20 --max-time 600 "$u" | sudo tar -C /usr/local -xz; then
-            OK=1; break
-          fi
-          sudo rm -rf /usr/local/go
-        done
-        if [ "$OK" -ne 1 ]; then
-          echo "::error::四个源都没拿到 Go ${VER}（arm64），无法绕过 go1.4 引导"
-          exit 1
-        fi
-        /usr/local/go/bin/go version
-        echo "GO_BOOTSTRAP_ROOT=/usr/local/go" >> "$GITHUB_ENV"
-
-    - name: 生成机型 .config
-      run: |
-        chmod +x scripts/build-config.sh
-        scripts/build-config.sh "${{ matrix.device }}" openwrt/.config
-        echo "--- 机型相关项 ---"
-        grep -E '^CONFIG_TARGET_(PROFILE|msm89xx_msm8916_DEVICE)' openwrt/.config
-        # arm64 宿主机用外部 Go 引导（见上一步）；x86 不设，保持上游默认的 go1.4 引导。
-        if [ -n "${GO_BOOTSTRAP_ROOT:-}" ]; then
-          sed -i '/^CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=/d' openwrt/.config
-          echo "CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=\"$GO_BOOTSTRAP_ROOT\"" >> openwrt/.config
-          echo "→ 外部 Go 引导: $GO_BOOTSTRAP_ROOT"
-        fi
-
-
-    - name: Load custom DIY_P2_SH
-      run: |
-        chmod +x $DIY_P2_SH
-        cd openwrt
-        $GITHUB_WORKSPACE/$DIY_P2_SH
-
-    # 放在 DIY_P2 之后：DIY_P2 会把 files-8916 覆盖层拷进 openwrt/files
-    - name: 校验固件覆盖层文件
-      run: |
-        chmod +x scripts/check-files-overlay.sh
-        scripts/check-files-overlay.sh
-
-    # 上游 feeds/packages/lang/rust 会去下载预编译 LLVM，稳定版 commit 往往没有这份产物，
-    # 直接 curl 404 让整个 world 构建失败（#33 就是这么挂的）。当前配置不需要 rust，
-    # 这里把它置空；真需要 rust 时会告警并原样保留。
-    - name: 处理 rust host 编译
-      run: |
-        chmod +x scripts/fix-rust-host.sh
-        scripts/fix-rust-host.sh openwrt
-
-    - name: SSH 调试有效时间6h! 连接后输入q 输入exit即可退出，自动继续后续编译流程
-      # 钉 sha：这个 action 会往 runner 里开 SSH，而 runner 持有 GITHUB_TOKEN 和
-      # contents: write，是整条链路里权限最高的第三方组件，不能让上游主干改代码就生效。
-      uses: WarpBuilds/action-debugger@34d2917fee828844b66d2097f65b1d9df6ce303d  # v2
-      if: ${{ inputs.ssh || contains(github.event.action, 'ssh') }}
-
-    - name: make defconfig
-      run: |
-        cd openwrt
-        make defconfig V=s
-
-    # ── 三份缓存 ────────────────────────────────────────────────────────
-    # key 一律带「源码 tag + 配置指纹」：
-    #   源码一更新就必须换 key，否则旧 stamp 会让 make 跳过编译，
-    #   产出和源码对不上的固件（这种错误在设备上才暴露，很难查）。
-    # tag 不可变 → 同一个 tag 反复跑 key 不变 → 第 2 次起必命中。
-
-    - name: 恢复 ccache 缓存
-      continue-on-error: true
-      id: cc
-      uses: actions/cache/restore@v5
-      with:
-        path: /mnt/openwrt/.ccache
-        # ccache 要持续累积，所以 key 带 run_id：每轮存一份新的，
-        # restore-keys 总能捞到上一轮那份。
-        key: ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ github.run_id }}
-        restore-keys: |
-          ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
-          ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
-
-    - name: Setup ccache
-      run: |
-       mkdir -p /mnt/openwrt/.ccache
-       export CCACHE_DIR=/mnt/openwrt/.ccache
-       export CCACHE_BASEDIR=/mnt/openwrt
-       export CCACHE_NOHASHDIR=true
-       echo "CCACHE_DIR=/mnt/openwrt/.ccache" >> "$GITHUB_ENV"
-       echo "CCACHE_BASEDIR=/mnt/openwrt" >> "$GITHUB_ENV"
-       echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
-       # 5G 而不是 10G：仓库缓存配额只有 10 GB，ccache 吃满会把 dl 和工具链挤掉
-       ccache -M 5G
-       ccache -o compression=true
-       ccache -o compression_level=1
-       ccache -o inode_cache=false
-       ccache -o compiler_check=content
-       ccache -o sloppiness=file_stat_matches,include_file_ctime,include_file_mtime,time_macros,pch_defines
-       ccache -p | grep -E "max_size|cache_dir"
-
-    # 主机工具与交叉工具链是 13 个机型完全共用的（只有最后打镜像才分机型），
-    # 一份缓存能被所有 job 复用。实测这一步冷编要 10~15 分钟，
-    # 缓存命中后 make 看到 stamp 齐全会直接跳过。
-    #
-    # 只缓存 host / toolchain 两层，不含 build_dir/target-*：
-    # 后者体积太大（GB 级），13 个 job 各下一遍不划算。
-    # key 里必须带 runner.arch：x86 上编出的 staging_dir/toolchain-* 是 x86_64 的
-    # 宿主机二进制，restore 到 arm64 上会让整个工具链变成「能跑但架构不对」的垃圾，
-    # 报错五花八门（Exec format error / 找不到 crt1.o）。两种架构各存一份。
-    #
-    # restore-keys 只回到「同源码 tag」为止，不跨 tag 回退：
-    # 跨 tag 恢复工具链有可能拿到过期的 stamp，让 make 跳过本该重编的部分。
-    # 上游发新 patch 版时多花 10 分钟冷编一次，比产出错固件划算。
-    - name: 恢复工具链与主机工具缓存
-      continue-on-error: true
-      id: owt
-      uses: actions/cache/restore@v5
-      with:
-        path: |
-          /mnt/openwrt/staging_dir/host
-          /mnt/openwrt/staging_dir/hostpkg
-          /mnt/openwrt/staging_dir/toolchain-*
-          /mnt/openwrt/build_dir/host
-          /mnt/openwrt/build_dir/hostpkg
-          /mnt/openwrt/build_dir/toolchain-*
-        key: owtoolchain-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config', 'scripts/msm89xx/toolchain/**', 'diy-part1.sh', 'diy-part2.sh') }}
-        restore-keys: |
-          owtoolchain-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
-
-    # dl 是下载源缓存，只省下载时间（实测 7.8 分钟 → 1.5 分钟）。
-    # 下载物按哈希寻址，跨源码复用是安全的，所以 restore-keys 可以放宽到分支级。
-    - name: 恢复下载源缓存
-      continue-on-error: true
-      id: dl
-      uses: actions/cache/restore@v5
-      with:
-        path: /mnt/openwrt/dl
-        key: dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config') }}
-        restore-keys: |
-          dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
-          dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
-
-    - name: 查看 openwrt 目录并校验配置
-      run: |
-        ls -la openwrt/ | head -30
-        echo "--- openwrt/.config ---"
-        ls -lh openwrt/.config
-        echo "--- 目标 ---"
-        grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)=' openwrt/.config || true
-        if ! grep -q '^CONFIG_TARGET_msm89xx=y' openwrt/.config; then
-          echo "::error::defconfig 之后 .config 里没有 CONFIG_TARGET_msm89xx=y，说明源码 $REPO_BRANCH 与 msm89xx target 不匹配（目标被裁掉了）。"
-          exit 1
-        fi
-        echo "✅ .config 仍是 msm89xx 目标"
-
-    # 这份 .config 会作为 Release 资产一起发布，单独编译 kmod 时用它精确复现构建环境。
-    - name: 自动上传最新源码生成.config编译配置
-      uses: actions/upload-artifact@v7
-      with:
-       name: build-config-${{ matrix.device }}
-       path: |
-         ${{ github.workspace }}/openwrt/.config
-         ${{ github.workspace }}/openwrt/feeds.conf.default
-       include-hidden-files: true
-
-    - name: Download package
-      run: |
-        cd openwrt
-        df -h . || true
-        # -j16 而不是 -j$(nproc)：下载是网络 IO，不是 CPU，4 核用 -j4 会白白空转
-        # 不用 output=$(...) 全量捕获：包多时输出能到几十 MB，既占内存又把日志吞掉
-        make download -j16 -k > /tmp/dl.log 2>&1 || echo "::warning::make download 有失败项（下面只展示尾部，完整日志见 /tmp/dl.log）"
-        echo "===== download 日志尾部 ====="
-        tail -40 /tmp/dl.log || true
-        if grep -qiE "Hash verification failed|checksum mismatch" /tmp/dl.log; then
-          echo "::warning::检测到校验失败的包："
-          grep -iE "Hash verification failed|checksum mismatch" /tmp/dl.log | head -50
-        fi
-        df -h . || true
-      shell: bash
-
-    # 下载完立刻存，不等编译：编译失败时这份缓存也保住了。
-    # continue-on-error：存缓存失败（配额满 / key 已存在 / 网络抖）绝不能带走编译成果。
-    - name: 保存下载源缓存（仅首个机型）
-      if: always() && matrix.device == needs.setup.outputs.leader && steps.dl.outputs.cache-hit != 'true'
-      continue-on-error: true
-      uses: actions/cache/save@v5
-      with:
-        path: /mnt/openwrt/dl
-        key: ${{ steps.dl.outputs.cache-primary-key }}
-
-    - name: 补丁应用预检
-      run: |
-         cd openwrt
-         bash $GITHUB_WORKSPACE/check-patches.sh
-
-    - name: make -j$(nproc)
-      id: compile
-      run: |
-        cd openwrt
-
-        echo "===== ccache BEFORE ====="
-        ccache --show-stats
-
-        T0=$(date +%s)
-        echo -e "$(nproc) thread compile"
-
-        # tee 保留实时日志（出问题时 GitHub 页面上看得到），同时留一份给失败摘要用。
-        # PIPESTATUS[0] 才是 make 的退出码，直接看 $? 会被 tee 的结果骗到。
-        set +e
-        make -j$(nproc) 2>&1 | tee /tmp/build.log
-        BUILD_EXIT=${PIPESTATUS[0]}
-        set -e
-
-        if [ $BUILD_EXIT -ne 0 ]; then
-          echo ""
-          echo "===== 失败摘要 ====="
-          grep -nE '^\s*\*\*\*|Error [0-9]+$|ERROR: ' /tmp/build.log 2>/dev/null | tail -40 || true
-          echo ""
-          echo "⚠️ 并行编译失败，用 -j1 续跑以拿到完整错误（已编好的部分不会重做）..."
-          set +e
-          make -j1 V=s
-          VERBOSE_EXIT=$?
-          set -e
-          [ $VERBOSE_EXIT -ne 0 ] && exit $VERBOSE_EXIT
-          echo "✅ 续跑编译成功"
-        else
-          echo "✅ 并行编译成功"
-        fi
-
-        T1=$(date +%s)
-        D=$(( T1 - T0 ))
-        echo "===== ccache AFTER ====="
-        ccache --show-stats | head -20
-
-        # 统计只写 step summary，绝不能让它的失败带走整轮编译成果。
-        # 这里原来写的是 printf "| `%s` | %d 分 %d 秒 |\n"：双引号内的反引号是
-        # 命令替换，bash 会去执行 `%s` 这个命令（报 "fg: no job control"），
-        # 格式串随之错位，机型名被喂给 %d（报 "printf: jz02v10: invalid number"），
-        # printf 返回非 0，在 -e 下直接判失败 —— #2、#3 两次 40 多分钟的编译
-        # 都是编译成功之后、死在这三行统计上的。改单引号 + 失败隔离。
-        {
-          echo ""
-          echo "### make 耗时"
-          echo ""
-          echo "| 机型 | 并行编译耗时 |"
-          echo "| --- | --- |"
-          printf '| `%s` | %d 分 %d 秒 |\n' "${{ matrix.device }}" $(( D / 60 )) $(( D % 60 ))
-        } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
-
-        echo "status=success" >> "$GITHUB_OUTPUT"
-        # 同理：grep 无匹配时返回 1，pipefail + -e 下会直接中断
-        grep '^CONFIG_TARGET.*DEVICE.*=y' .config 2>/dev/null \
-          | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME || true
-        if [ -s DEVICE_NAME ]; then
-          echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> "$GITHUB_ENV"
-        fi
-        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
-      shell: bash
-
-    # 纯统计，绝不参与成败判定：continue-on-error + set +e + 结尾 exit 0 三重保险。
-    # #2 就是被这一步带崩的 —— 路径写成了 /mnt/openwrt，而本仓库的 openwrt 就在工作目录下，
-    # 一个目录都不存在，du 最后返回 2，bash -e 直接判失败，前面 56 分钟的编译成果全丢。
-    - name: 构建体积统计与磁盘占用
-      if: (!cancelled())
-      continue-on-error: true
-      run: |
-        set +e
-        shopt -s nullglob
-        {
-          echo "### 构建体积（决定下一步能缓存多少）"
-          echo ""
-          echo "| 目录 | 大小 |"
-          echo "| --- | --- |"
-          for pat in openwrt/dl openwrt/.ccache \
-                     openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
-                     'openwrt/staging_dir/toolchain-*' \
-                     openwrt/build_dir/host openwrt/build_dir/hostpkg \
-                     'openwrt/build_dir/toolchain-*' 'openwrt/build_dir/target-*' \
-                     'openwrt/staging_dir/target-*' openwrt/bin; do
-            for x in $pat; do
-              [ -e "$x" ] || continue
-              # 大目录 du 可能跑几分钟，超时就记 ?，不让整步挂住
-              sz=$(timeout 90 du -sh "$x" 2>/dev/null | cut -f1)
-              printf '| `%s` | %s |\n' "$x" "${sz:-?}"
-            done
-          done
-        } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null
-        echo "--- 汇总 ---"
-        timeout 180 du -sh openwrt/staging_dir openwrt/build_dir 2>/dev/null || true
-        df -hT / | tail -2 || true
-        df -hT || true
-        exit 0
-
-    - name: Upload bin directory
-      uses: actions/upload-artifact@v7
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
-      with:
-        name: OpenWrt_bin_${{ env.REPO_BRANCH }}_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-        path: openwrt/bin
-
-    # 必须挂在编译成功上。以前这里只写了 !cancelled()，而「未取消」包含「前面步骤失败」，
-    # 于是 make 挂了这一步照样把 bin/targets 下的空目录标成 success 传上去，
-    # publish 就发了个只有元数据、0 个固件的 Release（#33 就是这么来的）。
-    - name: Organize files
-      id: organize
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
-      run: |
-        cd openwrt/bin/targets/*/*
-        rm -rf packages
-
-        # 再自证一次：三个固件镜像和 manifest 必须都在且非空，否则宁可失败也不发。
-        DEV="${{ matrix.device }}"
-        miss=0
-        for pat in '*-squashfs-sysupgrade.bin' '*-squashfs-system.img' '*-squashfs-boot.img' '*.manifest'; do
-          n=$(find . -maxdepth 1 -name "$pat" -size +0c | wc -l)
-          if [ "$n" -eq 0 ]; then
-            echo "::error::$DEV 缺少 $pat（或文件为空），不视为编译完成"
-            miss=$((miss+1))
+      - name: mkbootimg build
+        run: |
+          mkdir -p downloads
+          cd downloads
+          if [ ! -f mkbootimg_34.0.5-12build1_all.deb ]; then
+            echo "📥 mkbootimg deb not cached, downloading..."
+            wget https://github.com/xuxin1955/depend_ubuntu2204_openwrt/releases/download/ubuntu_26.04_LTS_mkbootimg/mkbootimg_34.0.5-12build1_all.deb
           else
-            echo "  ✓ $pat"
+            echo "✅ mkbootimg deb restored from cache"
           fi
-        done
-        [ "$miss" -eq 0 ] || exit 1
+          sudo dpkg -i mkbootimg_34.0.5-12build1_all.deb || true
+          sudo apt-get install -f -y
+          which mkbootimg
+          df -hT
 
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
+      - name: 下载 ImageBuilder
+        uses: actions/download-artifact@v7
+        with:
+          name: imagebuilder
+          path: ib
 
-    # 以前是「非 jz02v10 机型直接删掉这 5 个元数据文件」，为的是避开 13 个 job 写同名文件互相覆盖。
-    # 代价是全机型发布时 sha256sums / config.buildinfo 只描述 jz02v10，其余机型没有校验和。
-    # 现在统一加机型后缀保留，再由 publish 汇总生成一份全量的 sha256sums。
-    - name: 元数据加机型后缀
-      id: meta
-      if: steps.organize.outputs.status == 'success'
-      run: |
-        cd "$FIRMWARE"
-        DEV="${{ matrix.device }}"
-        for f in config.buildinfo feeds.buildinfo version.buildinfo profiles.json; do
-          if [ -f "$f" ]; then mv "$f" "$f.$DEV"; echo "  $f -> $f.$DEV"; fi
-        done
-        # 每个机型的完整 .config，供「单独编译 kmod」时精确复现
-        if [ -f "$GITHUB_WORKSPACE/openwrt/.config" ]; then
-          cp "$GITHUB_WORKSPACE/openwrt/.config" "config.$DEV.config"
-          echo "  config.$DEV.config"
-        else
-          echo "::warning::找不到 openwrt/.config，无法附带构建配置"
-        fi
-        # 单机型的 sha256sums 交给 publish 统一生成全量版本
-        rm -f sha256sums
-        # 构建元信息，publish 用来写 Release 说明
-        {
-          echo "device=$DEV"
-          echo "source=$REPO_BRANCH"
-          echo "kernel=$KERNEL_PATCHVER"
-          echo "run=${{ github.run_number }}"
-          echo "commit=${{ github.sha }}"
-          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        } > "meta.$DEV.txt"
-        cat "meta.$DEV.txt"
-        ls -lh
+      - name: 解包 ImageBuilder
+        run: |
+          set -eu
+          cd ib
+          ls -lh
+          T=$(ls -1 *imagebuilder*.tar.zst 2>/dev/null | head -1 || true)
+          [ -n "$T" ] || { echo "::error::artifact 里没有 imagebuilder tarball"; exit 1; }
+          echo "解包 $T（$(du -h "$T" | cut -f1)）"
+          tar -I zstd -xf "$T"
+          IBD=$(ls -d */ 2>/dev/null | grep -i imagebuilder | head -1 | sed 's#/$##')
+          [ -n "$IBD" ] || { echo "::error::解包后没有找到 imagebuilder 目录"; ls -la; exit 1; }
+          echo "IB_DIR=$PWD/$IBD" >> "$GITHUB_ENV"
+          echo "解包后目录: $IBD"
+          grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)=' "$IBD/.config" || true
+          ls "$IBD" | head -20
+          df -hT .
 
-    - name: Upload firmware directory
-      uses: actions/upload-artifact@v7
-      if: steps.compile.outputs.status == 'success' && steps.organize.outputs.status == 'success'
-      with:
-        name: OpenWrt_firmware_${{ matrix.device }}
-        path: ${{ env.FIRMWARE }}
+      # 覆盖层（files/）只能用 `make image FILES=<目录>` 注入，
+      # IB 不支持把 files 目录直接塞进源码树。这段逻辑和 diy-part2.sh 共用同一个脚本，
+      # 保证「编译路径」和「IB 路径」产出的 files/ 完全一致。
+      - name: 准备固件覆盖层
+        run: |
+          chmod +x scripts/prepare-files.sh
+          scripts/prepare-files.sh "$GITHUB_WORKSPACE/overlay"
+          echo "--- overlay 顶层 ---"
+          ls -la overlay
+          echo "--- uci-defaults ---"
+          ls overlay/etc/uci-defaults 2>/dev/null || true
 
-    # 放在最后、挂 always()：编译失败也要把工具链存下来。
-    # 这是本次重构最实在的一处修复 —— 以前用 actions/cache 的自动保存，
-    # 它的 post 步骤条件是 success()，#3 编译成功后死在统计步骤上，
-    # 40 分钟编出来的工具链一个字都没存，下次只能从零再来。
-    # 只让首个机型存：13 个 job 存同一个 key 等于把同一份东西上传 13 遍。
-    - name: 保存工具链与 ccache 缓存（仅首个机型）
-      if: always() && matrix.device == needs.setup.outputs.leader && steps.owt.outputs.cache-hit != 'true'
-      continue-on-error: true
-      uses: actions/cache/save@v5
-      with:
-        path: |
-          /mnt/openwrt/staging_dir/host
-          /mnt/openwrt/staging_dir/hostpkg
-          /mnt/openwrt/staging_dir/toolchain-*
-          /mnt/openwrt/build_dir/host
-          /mnt/openwrt/build_dir/hostpkg
-          /mnt/openwrt/build_dir/toolchain-*
-        key: ${{ steps.owt.outputs.cache-primary-key }}
+      # 每个机型的完整 .config（供 Build_kmods 精确复现内核配置）。
+      # 优先拿 build job 那份 defconfig 之后的配置改机型（最忠实）；
+      # 万一改不动，退回 base.config + 机型增量。
+      - name: 生成机型 .config
+        run: |
+          set -eu
+          chmod +x scripts/build-config.sh
+          DEV="${{ matrix.device }}"
+          if [ -s ib/build.config ] && scripts/build-config.sh --retarget "$DEV" ib/build.config "config.$DEV.config"; then
+            echo "✓ 由构建基底配置改机型得到 config.$DEV.config（$(wc -l < "config.$DEV.config") 行）"
+          else
+            scripts/build-config.sh "$DEV" "config.$DEV.config"
+            echo "✓ 由 base.config + 机型增量生成 config.$DEV.config（$(wc -l < "config.$DEV.config") 行）"
+          fi
+          grep -E '^CONFIG_TARGET_(PROFILE|msm89xx_msm8916_DEVICE)' "config.$DEV.config" | head -3
+          echo "本机型的固件包: $(grep -c '^CONFIG_PACKAGE_qcom-msm8916-' "config.$DEV.config") 个"
 
-    - name: 保存 ccache（仅首个机型）
-      if: always() && matrix.device == needs.setup.outputs.leader
-      continue-on-error: true
-      uses: actions/cache/save@v5
-      with:
-        path: /mnt/openwrt/.ccache
-        key: ${{ steps.cc.outputs.cache-primary-key }}
+      # IB 自己的包清单（DEFAULT_PACKAGES + profile）和本项目的固件**不是一回事**：
+      # 前者只有 40 个包、还含 7 个本项目故意没编的（wpad-basic-wolfssl / block-mount /
+      # default-settings-chn / kmod-nf-nathelper / kmod-rproc-wcnss / kmod-usb-chipidea /
+      # nftables），后者是 411 个包。照 IB 的默认清单打，出来的固件少 370 个包；
+      # 照 DEFAULT_PACKAGES 装，又会因为找不到那 7 个 apk 直接失败（#7 就是这么挂的）。
+      #
+      # 但也不能拿 CONFIG_PACKAGE_*=y 当包名：437 个符号里 95 个不是包
+      # （dnsmasq_full_dhcp / ATH_DFS / TAR_* 是 Config.in 的编译选项；
+      #   libcurl / libgcc / libbz2 在 apk 里叫 libcurl4 / libgcc1 / libbz2-1.0）。
+      # 所以包清单从代表机型的固件 manifest 来，再换成本机型的机型固件包。
+      # 详细理由见 scripts/ib-packages.sh 头部注释。
+      - name: 算出要装的包
+        run: |
+          set -eu
+          chmod +x scripts/ib-packages.sh
+          DEV="${{ matrix.device }}"
+          MAN="$GITHUB_WORKSPACE/ib/manifest.txt"
+          if [ ! -s "$MAN" ]; then
+            echo "::error::artifact 里没有 manifest.txt，算不出包清单"
+            ls -la "$GITHUB_WORKSPACE/ib" || true
+            exit 1
+          fi
+          echo "manifest: $(wc -l < "$MAN") 个包（代表机型 ${{ needs.setup.outputs.leader }}）"
+          scripts/ib-packages.sh "$IB_DIR" "$DEV" "$MAN" > ib-pkgs.txt
+          N=$(wc -w < ib-pkgs.txt)
+          M=$(tr ' ' '\n' < ib-pkgs.txt | grep -c '^-' || true)
+          echo "PACKAGES 参数: $(wc -c < ib-pkgs.txt) 字节 / 要装 $(($N - $M)) 个 / 剔除 $M 个"
+          # 自证三件事：包数在合理区间、没有编译选项混进来、机型固件包是本机型那套
+          [ "$N" -gt 380 ] && [ "$N" -lt 470 ] || {
+            echo "::error::包清单 $N 项不在 380~470 区间，明显不对（正常 408 + 12 剔除）"; exit 1; }
+          if tr ' ' '\n' < ib-pkgs.txt | grep -qE '^[A-Z]|_INCLUDE_|_full_'; then
+            echo "::error::清单里混进了非包名（编译选项），apk 会 no such package"
+            tr ' ' '\n' < ib-pkgs.txt | grep -E '^[A-Z]|_INCLUDE_|_full_' | head -10
+            exit 1
+          fi
+          tr ' ' '\n' < ib-pkgs.txt | grep '^qcom-msm8916-' | grep -qv "openstick-$DEV-" && {
+            echo "::error::清单里的机型固件包不是 $DEV 的"; exit 1; } || true
+          echo "  本机型固件包: $(tr ' ' '\n' < ib-pkgs.txt | grep -c '^qcom-msm8916-') 个"
 
-  # 所有机型都编完之后统一发布。
+      - name: make image
+        run: |
+          set -eu
+          cd "$IB_DIR"
+          DEV="${{ matrix.device }}"
+          # APK 的调用是 `apk --repositories-file $(TOPDIR)/repositories --repository packages/packages.adb`。
+          # 而 IB 只在「非 standalone」时才写这个 repositories 文件（CONFIG_IB_STANDALONE=y 就不写），
+          # 于是 apk 会刷一屏 "failed to read repositories: No such file or directory"。
+          # 不是致命错误（本地 packages.adb 照样能用），但日志太吵，而且将来 apk 变严格就会挂。
+          [ -e repositories ] || : > repositories
+          echo "=== 打 $DEV 的镜像 ==="
+          echo "PROFILE=DEVICE_openstick-$DEV"
+          echo "PACKAGES: $(wc -w < "$GITHUB_WORKSPACE/ib-pkgs.txt") 项"
+          df -hT . || true
+          T0=$(date +%s)
+          set +e
+          make image \
+            PROFILE="DEVICE_openstick-$DEV" \
+            PACKAGES="$(cat "$GITHUB_WORKSPACE/ib-pkgs.txt")" \
+            FILES="$GITHUB_WORKSPACE/overlay" \
+            -j$(nproc) 2>&1 | tee /tmp/image.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo ""
+            echo "===== 失败摘要 ====="
+            grep -nE '^\s*\*\*\*|Error [0-9]+$|ERROR: |no such package|not found|No such' /tmp/image.log 2>/dev/null | tail -40 || true
+            exit "$RC"
+          fi
+          T1=$(date +%s)
+          D=$(( T1 - T0 ))
+          {
+            echo ""
+            echo "### 打镜像耗时"
+            echo ""
+            echo "| 机型 | 耗时 |"
+            echo "| --- | --- |"
+            printf '| `%s` | %d 分 %d 秒 |\n' "$DEV" $(( D / 60 )) $(( D % 60 ))
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
+          echo "✅ $DEV 打镜像完成，用时 ${D}s"
+          ls -lh bin/targets/*/*/ | head -30
+
+      # 必须挂在上一步成功上。以前这里只写了 !cancelled()，而「未取消」包含「前面步骤失败」，
+      # 于是 make 挂了这一步照样把 bin/targets 下的空目录标成 success 传上去，
+      # publish 就发了个只有元数据、0 个固件的 Release（#33 就是这么来的）。
+      - name: Organize files
+        id: organize
+        run: |
+          set -eu
+          cd "$IB_DIR"/bin/targets/*/*
+          rm -rf packages
+
+          # 自证一次：三个固件镜像和 manifest 必须都在且非空，否则宁可失败也不发。
+          DEV="${{ matrix.device }}"
+          miss=0
+          for pat in '*-squashfs-sysupgrade.bin' '*-squashfs-system.img' '*-squashfs-boot.img' '*.manifest'; do
+            n=$(find . -maxdepth 1 -name "$pat" -size +0c | wc -l)
+            if [ "$n" -eq 0 ]; then
+              echo "::error::$DEV 缺少 $pat（或文件为空），不视为镜像完成"
+              miss=$((miss+1))
+            else
+              echo "  ✓ $pat"
+            fi
+          done
+          [ "$miss" -eq 0 ] || exit 1
+
+          echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      # 13 个 job 会写同名元数据文件，加机型后缀避免互相覆盖；
+      # 再由 publish 汇总生成一份全量的 sha256sums。
+      - name: 元数据加机型后缀
+        if: steps.organize.outputs.status == 'success'
+        run: |
+          set -eu
+          cd "$FIRMWARE"
+          DEV="${{ matrix.device }}"
+          for f in config.buildinfo feeds.buildinfo version.buildinfo profiles.json; do
+            if [ -f "$f" ]; then mv "$f" "$f.$DEV"; echo "  $f -> $f.$DEV"; fi
+          done
+          # 每个机型的完整 .config，供「单独编译 kmod」时精确复现
+          if [ -s "$GITHUB_WORKSPACE/config.$DEV.config" ]; then
+            cp "$GITHUB_WORKSPACE/config.$DEV.config" "config.$DEV.config"
+            echo "  config.$DEV.config"
+          else
+            echo "::warning::没有生成 config.$DEV.config"
+          fi
+          # 单机型的 sha256sums 交给 publish 统一生成全量版本
+          rm -f sha256sums
+          # 构建元信息，publish 用来写 Release 说明
+          {
+            echo "device=$DEV"
+            echo "source=$REPO_BRANCH"
+            echo "kernel=$(sed -n 's/^kernel=//p' "$GITHUB_WORKSPACE"/ib/meta.txt 2>/dev/null || echo unknown)"
+            echo "run=${{ github.run_number }}"
+            echo "commit=${{ github.sha }}"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "meta.$DEV.txt"
+          cat "meta.$DEV.txt"
+          ls -lh
+
+      - name: Upload firmware directory
+        uses: actions/upload-artifact@v7
+        if: steps.organize.outputs.status == 'success'
+        with:
+          name: OpenWrt_firmware_${{ matrix.device }}
+          path: ${{ env.FIRMWARE }}
+          retention-days: 7
+
+  # 所有机型都打完镜像之后统一发布。
   # 以前是 13 个 job 各自调 release-action 抢同一个 tag，能不能全传上去看运气；
-  # 现在构建 job 只上传 artifact，由这一个 job 汇总、算全量校验和、发一次 Release。
+  # 现在 image job 只上传 artifact，由这一个 job 汇总、算全量校验和、发一次 Release。
   #
-  # 发布前提：**所有**机型都编译成功。任一机型失败就整个不发布。
-  # matrix 用了 fail-fast: false，所以 needs.build.result 为 failure
+  # 发布前提：**所有**机型都成功。任一机型失败就整个不发布。
+  # matrix 用了 fail-fast: false，所以 needs.image.result 为 failure
   # 当且仅当至少有一个机型失败；缺机型却照发，等于给用户一个看起来完整其实残缺的 Release。
   publish:
-    needs: [setup, build]
-    if: needs.build.result == 'success'
+    needs: [setup, image]
+    if: needs.image.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       contents: write
       actions: write
     steps:
-    - name: Checkout
-      uses: actions/checkout@v7
+      - name: Checkout
+        uses: actions/checkout@v7
 
-    - name: 下载全部机型产物
-      uses: actions/download-artifact@v7
-      with:
-        pattern: OpenWrt_firmware_*
-        path: artifacts
+      - name: 下载全部机型产物
+        uses: actions/download-artifact@v7
+        with:
+          pattern: OpenWrt_firmware_*
+          path: artifacts
 
-    # 先把所有产物摊平到 out/，再按文件名里的机型逐个核对。
-    #
-    # 不能假设 download-artifact 的目录布局：只匹配到一个 artifact 时，它把内容
-    # 直接摊平到 path 下，不会建 OpenWrt_firmware_<机型>/ 子目录。第一版按子目录取，
-    # 结果 246MB 明明下全了却报「缺少机型 jz02v10 的产物目录」（V35）。
-    # 这里用 find 递归收集，两种布局都能覆盖。
-    - name: 汇总、校验完整性、生成校验和
-      id: assemble
-      run: |
-        mkdir -p out
-        find artifacts -type f -print0 | while IFS= read -r -d '' f; do
-          b="out/$(basename "$f")"
-          [ -e "$b" ] || cp "$f" "$b" || true
-        done
+      # 先把所有产物摊平到 out/，再按文件名里的机型逐个核对。
+      #
+      # 不能假设 download-artifact 的目录布局：只匹配到一个 artifact 时，它把内容
+      # 直接摊平到 path 下，不会建 OpenWrt_firmware_<机型>/ 子目录。第一版按子目录取，
+      # 结果 246MB 明明下全了却报「缺少机型 jz02v10 的产物目录」（V35）。
+      # 这里用 find 递归收集，两种布局都能覆盖。
+      - name: 汇总、校验完整性、生成校验和
+        id: assemble
+        run: |
+          mkdir -p out
+          find artifacts -type f -print0 | while IFS= read -r -d '' f; do
+            b="out/$(basename "$f")"
+            [ -e "$b" ] || cp "$f" "$b" || true
+          done
 
-        cd out
-        DEVS=$(ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
-        echo "实际产出机型（$(echo $DEVS | wc -w) 个）: ${DEVS:-无}"
-        echo "文件数：$(ls -1 | wc -l)"
-        echo "devs=$(echo $DEVS)" >> "$GITHUB_OUTPUT"
+          cd out
+          DEVS=$(ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
+          echo "实际产出机型（$(echo $DEVS | wc -w) 个）: ${DEVS:-无}"
+          echo "文件数：$(ls -1 | wc -l)"
+          echo "devs=$(echo $DEVS)" >> "$GITHUB_OUTPUT"
 
-        # ---- 校验：每个期望机型都必须有像样的固件 ----
-        EXPECTED="${{ needs.setup.outputs.list }}"
-        echo "期望机型（$(echo $EXPECTED | wc -w) 个）: $EXPECTED"
-        fail=0
-        for d in $EXPECTED; do
-          # 该机型的所有文件（文件名里带 -<机型>- 或 .<机型>.）
-          files=$(ls -1 | grep -E "[-.]${d}([-.]|$)" || true)
-          if [ -z "$files" ]; then
-            echo "::error::$d 没有任何文件"
-            fail=$((fail+1)); continue
-          fi
+          # ---- 校验：每个期望机型都必须有像样的固件 ----
+          EXPECTED="${{ needs.setup.outputs.list }}"
+          echo "期望机型（$(echo $EXPECTED | wc -w) 个）: $EXPECTED"
+          fail=0
+          for d in $EXPECTED; do
+            # 该机型的所有文件（文件名里带 -<机型>- 或 .<机型>.）
+            files=$(ls -1 | grep -E "[-.]${d}([-.]|$)" || true)
+            if [ -z "$files" ]; then
+              echo "::error::$d 没有任何文件"
+              fail=$((fail+1)); continue
+            fi
 
-          for key in 'squashfs-sysupgrade.bin' 'squashfs-system.img' 'squashfs-boot.img' '.manifest'; do
-            if ! printf '%s\n' "$files" | grep -q -- "$key"; then
-              echo "::error::$d 缺少 *$key"
+            for key in 'squashfs-sysupgrade.bin' 'squashfs-system.img' 'squashfs-boot.img' '.manifest'; do
+              if ! printf '%s\n' "$files" | grep -q -- "$key"; then
+                echo "::error::$d 缺少 *$key"
+                fail=$((fail+1))
+              fi
+            done
+
+            # 体积下限：msm8916 的 sysupgrade 在 100MB 量级，低于 20MB 一定不是完整固件
+            fsz=$(printf '%s\n' "$files" | grep -- 'squashfs-sysupgrade.bin' | head -1)
+            sz=0
+            [ -n "$fsz" ] && sz=$(stat -c %s "$fsz" 2>/dev/null || echo 0)
+            sz=${sz:-0}
+            if [ "$sz" -lt 20000000 ]; then
+              echo "::error::$d 的 sysupgrade.bin 只有 $sz 字节，不像打出来的固件"
               fail=$((fail+1))
+            else
+              echo "  ✓ $d  sysupgrade=$(numfmt --to=iec "$sz")"
             fi
           done
 
-          # 体积下限：msm8916 的 sysupgrade 在 100MB 量级，低于 20MB 一定不是完整固件
-          fsz=$(printf '%s\n' "$files" | grep -- 'squashfs-sysupgrade.bin' | head -1)
-          sz=0
-          [ -n "$fsz" ] && sz=$(stat -c %s "$fsz" 2>/dev/null || echo 0)
-          sz=${sz:-0}
-          if [ "$sz" -lt 20000000 ]; then
-            echo "::error::$d 的 sysupgrade.bin 只有 $sz 字节，不像编译完成的固件"
-            fail=$((fail+1))
-          else
-            echo "  ✓ $d  sysupgrade=$(numfmt --to=iec "$sz")"
+          if [ "$fail" -gt 0 ]; then
+            echo "::error::产物不完整（$fail 项），不发布 Release"
+            exit 1
           fi
-        done
+          echo "✅ $(echo $EXPECTED | wc -w) 个机型的产物都完整"
 
-        if [ "$fail" -gt 0 ]; then
-          echo "::error::产物不完整（$fail 项），不发布 Release"
-          exit 1
-        fi
-        echo "✅ $(echo $EXPECTED | wc -w) 个机型的产物都完整"
-
-        # ---- 每个机型一份校验清单 + 一份全量 ----
-        for d in $DEVS; do
-          ls -1 | grep -E "[-.]${d}([-.]|$)" | grep -v '^sha256sums' \
-            | while IFS= read -r f; do sha256sum "$f"; done > "sha256sums.$d"
-          echo "  sha256sums.$d -> $(wc -l < "sha256sums.$d") 个文件"
-        done
-
-        # 全量：覆盖 out/ 下所有文件（含上面那些按机型的清单）
-        sha256sum * > ../sha256sums
-        mv ../sha256sums .
-        echo "===== sha256sums 行数：$(wc -l < sha256sums) ====="
-
-    - name: 生成 Release 说明
-      id: tag
-      run: |
-        # 版本来自 setup 的解析结果，不再读 inputs（repository_dispatch 下没有 inputs）
-        BR="${{ needs.setup.outputs.source }}"
-        [ -n "$BR" ] || BR="unknown"
-        BR_TAG="${BR//\//-}"
-
-        echo "release_tag=MSM8916-${BR_TAG}-$(date +%Y.%m.%d)-V${{ github.run_number }}" >> $GITHUB_OUTPUT
-        echo "release_name=MSM8916-${BR_TAG}-$(date +%Y.%m.%d-%H%M)" >> $GITHUB_OUTPUT
-
-        # tag 构建 = 正式版，分支构建 = 快照（source 手动填分支时的兜底）
-        case "$BR" in
-          v[0-9]*) KIND="稳定版 ${BR#v}" ;;
-          *)       KIND="快照版 ${BR}" ;;
-        esac
-
-        # 实际产出的机型与内核，全部从 meta.<device>.txt 读
-        DEVS=$(cd out && ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
-        KVER=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^kernel=//p' | sort -u | tr '\n' ' ')
-
-        {
-          echo "## 高通 8916 系列 immortalwrt"
-          echo ""
-          echo "- 编译时间: $(date +'%Y-%m-%d %H:%M:%S')"
-          echo "- 版本: $KIND"
-          echo "- 源码: https://github.com/immortalwrt/immortalwrt @ ${BR}"
-          echo "- 内核: ${KVER:-unknown}（源码自带，未做任何替换）"
-          echo "- 管理地址: 192.168.10.1"
-          echo "- 默认用户 root，默认密码为空"
-          echo ""
-          echo "### 本次机型（$(echo $DEVS | wc -w) 个）"
-          echo ""
-          if [ -f scripts/device-table.sh ]; then
-            # 机型表由 scripts/device-table.sh 从 msm8916.mk 解析（厂商 / 型号 / 继承关系），
-            # 解析不出来就退回 —，不让 Release 说明生成失败。
-            echo "| 机型 | 厂商 | 型号 |"
-            echo "| --- | --- | --- |"
-            for d in $DEVS; do
-              v=$(sh scripts/device-table.sh --get "$d" vendor 2>/dev/null || true)
-              m=$(sh scripts/device-table.sh --get "$d" model 2>/dev/null || true)
-              echo "| \`$d\` | ${v:-—} | ${m:-—} |"
-            done
-          else
-            echo '```'
-            echo "$DEVS"
-            echo '```'
-          fi
-          echo ""
-          echo "固件文件名里带机型，例如 \`...-openstick-jz02v10-squashfs-sysupgrade.bin\`，"
-          echo "按文件名排序同一机型的会挨在一起。"
-          echo ""
-          echo "### 每个机型要下哪几个"
-          echo ""
-          cd out
+          # ---- 每个机型一份校验清单 + 一份全量 ----
           for d in $DEVS; do
-            files=$(ls -1 | grep -E "[-.]${d}([-.]|\$)" | grep -v '^sha256sums' | sort)
-            echo "<details><summary><b>$d</b> — $(echo "$files" | wc -l) 个文件</summary>"
-            echo ""
-            echo '```'
-            echo "$files"
-            echo '```'
-            echo ""
-            echo "</details>"
-            echo ""
+            ls -1 | grep -E "[-.]${d}([-.]|$)" | grep -v '^sha256sums' \
+              | while IFS= read -r f; do sha256sum "$f"; done > "sha256sums.$d"
+            echo "  sha256sums.$d -> $(wc -l < "sha256sums.$d") 个文件"
           done
-          cd ..
-          echo "| 文件 | 用途 |"
-          echo "| --- | --- |"
-          echo "| \`*-squashfs-sysupgrade.bin\` | **日常升级用这个**（系统内 / Web 在线升级） |"
-          echo "| \`*-squashfs-system.img\` | 首次刷机，改名为 \`rootfs.img\` |"
-          echo "| \`*-squashfs-boot.img\` | 首次刷机，改名为 \`boot.img\` |"
-          echo "| \`*.manifest\` | 固件包清单 |"
-          echo "| \`config.<机型>.config\` | 构建时实际使用的完整 .config，编 kmod 时作基线 |"
-          echo "| \`*.buildinfo.<机型>\` / \`profiles.json.<机型>\` / \`meta.<机型>.txt\` | 构建输入快照，便于复现 |"
-          echo ""
-          echo "### 刷机"
-          echo "- 首次刷机：\`*-system.img\` + \`*-boot.img\` 配仓库里的 flash.zip 线刷"
-          echo "- 已在用本固件：直接升级 \`*-squashfs-sysupgrade.bin\`"
-          echo ""
-          echo "### 校验"
-          echo "- \`sha256sums\` — 本次发布的**全部**文件"
-          echo "- \`sha256sums.<机型>\` — 只要自己那个机型的文件"
-          echo ""
-          echo '```'
-          echo "# 全量"
-          echo "sha256sum -c sha256sums"
-          echo ""
-          echo "# 只验自己机型"
-          echo "sha256sum -c sha256sums.jz02v10"
-          echo '```'
-          echo ""
-          echo "### 补装内核模块"
-          echo ""
-          echo "需要 \`kmod-*\` 时跑 \`Build_kmods_msm8916\` 工作流，"
-          echo "\`release_tag\` 填本页的标签即可。它读这里附带的 \`config.<机型>.config\` 复现内核配置。"
-          echo ""
-          echo "### 主要插件"
-          for m in out/*.manifest; do
-            [ -f "$m" ] || continue
-            grep -o 'luci-app-[a-zA-Z0-9_-]*' "$m" 2>/dev/null
-          done | sort -u | sed 's/^/- /'
-        } > release.txt
-        cat release.txt
-        echo "status=success" >> $GITHUB_OUTPUT
 
-    - name: 发布 Release
-      if: steps.tag.outputs.status == 'success'
-      # 钉 sha：持有 contents: write，能改写仓库的 Release 资产
-      uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd  # v1.21.0
-      with:
-        tag: ${{ steps.tag.outputs.release_tag }}
-        name: ${{ steps.tag.outputs.release_name }}
-        bodyFile: release.txt
-        artifacts: out/**/*
-        artifactErrorsFailBuild: false
-        allowUpdates: true
-        replacesArtifacts: true
-        draft: false
-        prerelease: false
+          # 全量：覆盖 out/ 下所有文件（含上面那些按机型的清单）
+          sha256sum * > ../sha256sums
+          mv ../sha256sums .
+          echo "===== sha256sums 行数：$(wc -l < sha256sums) ====="
+
+      - name: 生成 Release 说明
+        id: tag
+        run: |
+          # 版本来自 setup 的解析结果，不再读 inputs（repository_dispatch 下没有 inputs）
+          BR="${{ needs.setup.outputs.source }}"
+          [ -n "$BR" ] || BR="unknown"
+          BR_TAG="${BR//\//-}"
+
+          echo "release_tag=MSM8916-${BR_TAG}-$(date +%Y.%m.%d)-V${{ github.run_number }}" >> $GITHUB_OUTPUT
+          echo "release_name=MSM8916-${BR_TAG}-$(date +%Y.%m.%d-%H%M)" >> $GITHUB_OUTPUT
+
+          # tag 构建 = 正式版，分支构建 = 快照（source 手动填分支时的兜底）
+          case "$BR" in
+            v[0-9]*) KIND="稳定版 ${BR#v}" ;;
+            *)       KIND="快照版 ${BR}" ;;
+          esac
+
+          # 实际产出的机型与内核，全部从 meta.<device>.txt 读
+          DEVS=$(cd out && ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
+          KVER=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^kernel=//p' | sort -u | tr '\n' ' ')
+
+          {
+            echo "## 高通 8916 系列 immortalwrt"
+            echo ""
+            echo "- 编译时间: $(date +'%Y-%m-%d %H:%M:%S')"
+            echo "- 版本: $KIND"
+            echo "- 源码: https://github.com/immortalwrt/immortalwrt @ ${BR}"
+            echo "- 内核: ${KVER:-unknown}（源码自带，未做任何替换）"
+            echo "- 管理地址: 192.168.10.1"
+            echo "- 默认用户 root，默认密码为空"
+            echo ""
+            echo "### 本次机型（$(echo $DEVS | wc -w) 个）"
+            echo ""
+            if [ -f scripts/device-table.sh ]; then
+              # 机型表由 scripts/device-table.sh 从 msm8916.mk 解析（厂商 / 型号 / 继承关系），
+              # 解析不出来就退回 —，不让 Release 说明生成失败。
+              echo "| 机型 | 厂商 | 型号 |"
+              echo "| --- | --- | --- |"
+              for d in $DEVS; do
+                v=$(sh scripts/device-table.sh --get "$d" vendor 2>/dev/null || true)
+                m=$(sh scripts/device-table.sh --get "$d" model 2>/dev/null || true)
+                echo "| \`$d\` | ${v:-—} | ${m:-—} |"
+              done
+            else
+              echo '```'
+              echo "$DEVS"
+              echo '```'
+            fi
+            echo ""
+            echo "固件文件名里带机型，例如 \`...-openstick-jz02v10-squashfs-sysupgrade.bin\`，"
+            echo "按文件名排序同一机型的会挨在一起。"
+            echo ""
+            echo "### 每个机型要下哪几个"
+            echo ""
+            cd out
+            for d in $DEVS; do
+              files=$(ls -1 | grep -E "[-.]${d}([-.]|\$)" | grep -v '^sha256sums' | sort)
+              echo "<details><summary><b>$d</b> — $(echo "$files" | wc -l) 个文件</summary>"
+              echo ""
+              echo '```'
+              echo "$files"
+              echo '```'
+              echo ""
+              echo "</details>"
+              echo ""
+            done
+            cd ..
+            echo "| 文件 | 用途 |"
+            echo "| --- | --- |"
+            echo "| \`*-squashfs-sysupgrade.bin\` | **日常升级用这个**（系统内 / Web 在线升级） |"
+            echo "| \`*-squashfs-system.img\` | 首次刷机，改名为 \`rootfs.img\` |"
+            echo "| \`*-squashfs-boot.img\` | 首次刷机，改名为 \`boot.img\` |"
+            echo "| \`*.manifest\` | 固件包清单 |"
+            echo "| \`config.<机型>.config\` | 构建时实际使用的完整 .config，编 kmod 时作基线 |"
+            echo "| \`*.buildinfo.<机型>\` / \`profiles.json.<机型>\` / \`meta.<机型>.txt\` | 构建输入快照，便于复现 |"
+            echo ""
+            echo "### 刷机"
+            echo "- 首次刷机：\`*-system.img\` + \`*-boot.img\` 配仓库里的 flash.zip 线刷"
+            echo "- 已在用本固件：直接升级 \`*-squashfs-sysupgrade.bin\`"
+            echo ""
+            echo "### 校验"
+            echo "- \`sha256sums\` — 本次发布的**全部**文件"
+            echo "- \`sha256sums.<机型>\` — 只要自己那个机型的文件"
+            echo ""
+            echo '```'
+            echo "# 全量"
+            echo "sha256sum -c sha256sums"
+            echo ""
+            echo "# 只验自己机型"
+            echo "sha256sum -c sha256sums.jz02v10"
+            echo '```'
+            echo ""
+            echo "### 补装内核模块"
+            echo ""
+            echo "需要 \`kmod-*\` 时跑 \`Build_kmods_msm8916\` 工作流，"
+            echo "\`release_tag\` 填本页的标签即可。它读这里附带的 \`config.<机型>.config\` 复现内核配置。"
+            echo ""
+            echo "### 主要插件"
+            for m in out/*.manifest; do
+              [ -f "$m" ] || continue
+              grep -o 'luci-app-[a-zA-Z0-9_-]*' "$m" 2>/dev/null
+            done | sort -u | sed 's/^/- /'
+          } > release.txt
+          cat release.txt
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 发布 Release
+        if: steps.tag.outputs.status == 'success'
+        # 钉 sha：持有 contents: write，能改写仓库的 Release 资产
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd  # v1.21.0
+        with:
+          tag: ${{ steps.tag.outputs.release_tag }}
+          name: ${{ steps.tag.outputs.release_name }}
+          bodyFile: release.txt
+          artifacts: out/**/*
+          artifactErrorsFailBuild: false
+          allowUpdates: true
+          replacesArtifacts: true
+          draft: false
+          prerelease: false
 
   # 清理与发布解耦：即使因为构建失败而没有发布，旧 run 和旧缓存也要照常清。
   # 这两步以前挂在 publish 里，publish 一旦跳过就永远不清，缓存会顶到 10 GB 上限。
@@ -1121,72 +1418,72 @@ jobs:
     permissions:
       actions: write
     steps:
-    # 删除旧 run 以前写在每个机型 job 里，13 个 job 并发打同一个 API，
-    # 各自按 per_page=100 的窗口算「哪些该删」，既浪费又容易互相踩。放到这里只跑一次。
-    - name: Delete old workflow runs via GitHub API
-      if: always()
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RETAIN_DAYS: 2
-        KEEP_MINIMUM_RUNS: 2
-      run: |
-        RUNS=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
-          "https://api.github.com/repos/${{ github.repository }}/actions/runs?per_page=100")
-        CUTOFF=$(date -d "-${RETAIN_DAYS} days" +%s)
-        DEL_IDS=$(echo "$RUNS" | jq -r --arg cutoff "$CUTOFF" --argjson keep "$KEEP_MINIMUM_RUNS" '
-          [.workflow_runs[]
-            | select((now - (.created_at | fromdateiso8601)) > ($cutoff | tonumber))
-            | {id, created_at}
-          ]
-          | sort_by(.created_at)
-          | .[:-$keep]
-          | .[].id
-        ')
-        if [[ -z "$DEL_IDS" ]]; then
-          echo "No old runs to delete."
-        else
-          echo "$DEL_IDS" | while read run_id; do
-            echo "Deleting run $run_id"
-            curl -s -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
-              "https://api.github.com/repos/${{ github.repository }}/actions/runs/$run_id"
-          done
-        fi
-
-    # 仓库缓存配额只有 10 GB，三份缓存必须一起算账：
-    #   dl         ~2.7 GB × 1
-    #   工具链      ~2.5 GB × 1
-    #   ccache     ~1.5 GB × 2
-    # 合计约 8 GB。留 1 份 dl / 工具链是因为它们跟「源码 tag」绑定，
-    # 同一个 tag 内多留几份没有意义；ccache 要跨轮累积所以留 2 份。
-    # 固件缓存和 kmod 缓存分开计数，避免 kmod 把又小又贵的固件缓存挤掉。
-    - name: 清理旧缓存
-      if: always()
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        CACHES=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
-          "https://api.github.com/repos/${{ github.repository }}/actions/caches?per_page=100")
-        prune() {
-          prefix="$1"; keep="$2"
-          ids=$(echo "$CACHES" | jq -r --argjson keep "$keep" --arg p "$prefix" '
-            [.actions_caches[]
-              | select(.key | startswith($p))
-              | {id, created_at}]
+      # 删除旧 run 以前写在每个机型 job 里，13 个 job 并发打同一个 API，
+      # 各自按 per_page=100 的窗口算「哪些该删」，既浪费又容易互相踩。放到这里只跑一次。
+      - name: Delete old workflow runs via GitHub API
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RETAIN_DAYS: 2
+          KEEP_MINIMUM_RUNS: 2
+        run: |
+          RUNS=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs?per_page=100")
+          CUTOFF=$(date -d "-${RETAIN_DAYS} days" +%s)
+          DEL_IDS=$(echo "$RUNS" | jq -r --arg cutoff "$CUTOFF" --argjson keep "$KEEP_MINIMUM_RUNS" '
+            [.workflow_runs[]
+              | select((now - (.created_at | fromdateiso8601)) > ($cutoff | tonumber))
+              | {id, created_at}
+            ]
             | sort_by(.created_at)
             | .[:-$keep]
             | .[].id
-          ' 2>/dev/null || true)
-          if [[ -z "$ids" ]]; then
-            echo "前缀 $prefix：无需清理"
+          ')
+          if [[ -z "$DEL_IDS" ]]; then
+            echo "No old runs to delete."
           else
-            echo "$ids" | while read cid; do
-              echo "删除缓存 $cid（$prefix，保留最新 $keep 份）"
+            echo "$DEL_IDS" | while read run_id; do
+              echo "Deleting run $run_id"
               curl -s -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
-                "https://api.github.com/repos/${{ github.repository }}/actions/caches/$cid"
+                "https://api.github.com/repos/${{ github.repository }}/actions/runs/$run_id"
             done
           fi
-        }
-        prune "ccache-msm8916-"   2
-        prune "kmod-ccache-msm8916-" 2
-        prune "dl-msm8916-"       1
-        prune "owtoolchain-"      1
+
+      # 仓库缓存配额只有 10 GB，四份缓存必须一起算账：
+      #   ib        ~0.4 GB × 1   ← 命中它就是 8 分钟出全机型，最贵的一份
+      #   dl        ~2.7 GB × 1
+      #   工具链     ~2.5 GB × 1
+      #   ccache    ~1.5 GB × 1   （只在换 tag 冷编时救急，留一份够了）
+      # 合计约 7 GB，留出余量给 kmod 工作流的缓存。
+      - name: 清理旧缓存
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CACHES=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/caches?per_page=100")
+          prune() {
+            prefix="$1"; keep="$2"
+            ids=$(echo "$CACHES" | jq -r --argjson keep "$keep" --arg p "$prefix" '
+              [.actions_caches[]
+                | select(.key | startswith($p))
+                | {id, created_at}]
+              | sort_by(.created_at)
+              | .[:-$keep]
+              | .[].id
+            ' 2>/dev/null || true)
+            if [[ -z "$ids" ]]; then
+              echo "前缀 $prefix：无需清理"
+            else
+              echo "$ids" | while read cid; do
+                echo "删除缓存 $cid（$prefix，保留最新 $keep 份）"
+                curl -s -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
+                  "https://api.github.com/repos/${{ github.repository }}/actions/caches/$cid"
+              done
+            fi
+          }
+          prune "ib-msm8916-"      1
+          prune "ccache-msm8916-"  1
+          prune "kmod-ccache-msm8916-" 2
+          prune "dl-msm8916-"      1
+          prune "owtoolchain-"     1

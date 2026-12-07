@@ -33,15 +33,40 @@
 
 前三个要手动触发；后两个是自动的，`Check_repo` 负责「别等到两小时后才炸」，`Watch_upstream` 负责「上游发了新版别漏编」。
 
-固件构建分两段：
+固件构建分三段：
 
 ```
-build  job × N   每个机型一个 job，只负责编译 + 上传 artifact
+build  job × 1    编一次包（434 个 CONFIG_PACKAGE_*=y），额外产出一个 ImageBuilder tarball
+       ↓  artifact: imagebuilder（tarball 514 MB + build.config + manifest.txt）
+image  job × 13   解包 IB → make image PROFILE=DEVICE_<机型> PACKAGES=<清单> FILES=<覆盖层>
+                  1~2 分钟一个，并行
        ↓
-publish job      等全部机型结束，汇总所有产物 → 生成全量 sha256sums → 发一次 Release
+publish job       等全部机型结束，汇总所有产物 → 生成全量 sha256sums → 发一次 Release
 ```
 
-之所以拆成两段：以前 13 个 job 各自调 release-action 往同一个 tag 里塞文件，能不能全传上去看运气；而 `config.buildinfo`、`sha256sums` 这类文件名不带机型，只能靠「非 jz02v10 机型直接删掉」来避开覆盖，代价是全机型发布时校验和只覆盖了 jz02v10。现在元数据统一加机型后缀保留，校验和由 publish 一次性算全量。
+**为什么是两段而不是 13 个 job 各编一遍**：以前 13 个 job 各编一遍，墙钟时间就等于单个 job 的
+冷编时间（56 分钟），缓存也只能覆盖 dl / 工具链 / ccache，真正吃时间的 `build_dir/target-*`
+既塞不进 10 GB 配额、也不能让 13 个 job 各下一遍。改用 OpenWrt 官方的
+[ImageBuilder](https://openwrt.org/docs/guide-user/additional-software/imagebuilder) 之后，
+「编译」这件事只做一次，产物（预编译包 + 预编译内核 + 打镜像用的 host 工具）整体缓存起来，
+13 个机型各自解包 IB 装包拼镜像 —— 全程零编译。
+
+**image 阶段的包清单从哪来**：从代表机型的固件 manifest 来，不是从 `.config` 来。
+`make image` 的 `PACKAGES=` 不是可选项 —— IB 自己的默认清单只有 40 个包、还含 7 个项目
+故意没编的（`wpad-basic-wolfssl`、`block-mount`、`nftables` 等），照它打出来的固件少 370 个包。
+但 `.config` 里那 437 个 `CONFIG_PACKAGE_*=y` 也不能直接用：95 个不是包
+（`dnsmasq_full_dhcp`、`ATH_DFS`、`TAR_ZSTD` 是 `Config.in` 的编译选项；
+`libcurl`、`libgcc`、`libbz2` 在 apk 里叫 `libcurl4`、`libgcc1`、`libbz2-1.0`）。
+manifest 是「这台机器实际装了哪些包」的权威答案（411 个真实包名），
+换掉机型固件包、再剔掉没编的，就是每个机型该装的那 408 个。
+细节见 `scripts/ib-packages.sh` 头部。
+
+**为什么不是「1 个 job 串行出 13 套固件」**：13 个机型的 modem / wcnss 固件不同，各需独立 rootfs，
+这要 `CONFIG_TARGET_PER_DEVICE_ROOTFS`，而它依赖 `CONFIG_TARGET_MULTI_PROFILE` —— 打开会改掉
+`DEVICE_CHECK_PROFILE` 的 kconfig 符号名，13 个机型文件全要重写；而且单 job 串行打 13 个 rootfs
+要 10~15 分钟，白扔并行。IB 把机型差异表达在 profile 的 `Target-Profile-Packages` 里，两件事都绕开了。
+
+**为什么 publish 单独一段**：以前 13 个 job 各自调 release-action 往同一个 tag 里塞文件，能不能全传上去看运气；而 `config.buildinfo`、`sha256sums` 这类文件名不带机型，只能靠「非 jz02v10 机型直接删掉」来避开覆盖，代价是全机型发布时校验和只覆盖了 jz02v10。现在元数据统一加机型后缀保留，校验和由 publish 一次性算全量。
 
 
 ## 源码版本：只跟最新稳定版
@@ -54,7 +79,7 @@ AUTO_BUILD=0      # 0=只报告，1=上游发新版时自动开编
 ```
 
 `setup` job 用 `git ls-remote` 取该系列下最大的 patch tag（`v25.12.0/1/2` → `v25.12.2`），
-全流程钉在这一个**不可变 tag** 上，13 个机型 job 共用同一个版本。
+全流程钉在这一个**不可变 tag** 上，build / image 所有 job 共用同一个版本。
 
 | 场景 | 要做什么 |
 | --- | --- |
@@ -79,34 +104,55 @@ AUTO_BUILD=0      # 0=只报告，1=上游发新版时自动开编
 
 ### 时间都花在哪
 
-实测（4 核 ARM runner，13 个机型 job **并行**，墙钟时间 ≈ 最慢那个 job）：
+实测（4 核 ARM runner）。`#4` 是旧方案单机型全冷编，`#8` 是两段式的首次验证：
 
-| 阶段 | 冷启动 | 缓存热 |
-| --- | --- | --- |
-| 准备（checkout → feeds → defconfig） | 3 min | 3 min |
-| `make download` | 7.8 min | 1.5 min |
-| `make -j4` | 45 min | ~28 min |
-| **合计** | **~56 min** | **~33 min** |
+| 阶段 | 全冷（`#4`） | 工具链命中、IB 未命中（`#8`） | IB 命中 |
+| --- | --- | --- | --- |
+| 准备（checkout → feeds → defconfig） | 3 min | 3.5 min | — |
+| `make download` | 7.8 min | 0.5 min（dl 缓存命中） | — |
+| `make -j$(nproc)`（编包 + 产 IB tarball） | 68 min | **34 min** | — |
+| build job 小计 | 82 min | **40.5 min** | ~2 min（连源码都不 clone） |
+| image job ×13（并行） | — | **2 min**（单个 `make image` 46 秒） | 2 min |
+| publish | 0.5 min | 4.5 min（13 机型 × 8 个元数据文件） | 4.5 min |
+| **合计墙钟** | **85 min** | **47.5 min** | **~9 min** |
 
-13 个机型是并行的，墙钟时间不是 13 倍 —— 所以提速只能从「单个 job 的 56 分钟」里抠。
-抠不动的地方（`make -j4` 本身）就是 4 核 runner 的物理下限，换更大的机器才行。
+`#8` 那次 `make image` 单个只要 **46 秒**（13 个并行，墙钟 2 分 07 秒），全程零编译 ——
+这就是两段式要买的东西：把「编译」从 13 次降到 1 次。
 
-### 三层缓存
+冷启动那 40 分钟没有捷径 —— 434 个包在 4 核上就是这么久。真正决定「日常用起来快不快」
+的是 IB 命中：源码 tag 没变、配置没改，整条链 9 分钟出全机型。
+
+> 顺带一个把「全量构建缓存」这条路彻底否掉的实测数据（`#4` 的构建体积统计）：
+> `build_dir` **20 GB**、`staging_dir` 2.7 GB。仓库缓存配额只有 10 GB，
+> 想缓存整个构建树根本没门 —— 这正是改用 ImageBuilder（tarball 只有几百 MB）的直接原因。
+
+> **等价性怎么验证的**：`#8` 用 IB 打出的 jz02v10 固件，包清单与 `#4` 用 buildroot 打出的
+> **字节级完全相同**（411 个包 / 12035 字节）。也就是说「换成 IB」没有偷偷换掉固件内容。
+> 这是每轮重构都必须做的一次对照 —— 只比「能出镜像」不够，要比「出的东西一样」。
+
+> 参考项目 `MSM8916-Linux-Actions` 的 179 秒也是同一个道理：它的 kernel 阶段整段命中缓存被跳过，
+> image 阶段恒定 123~134 秒、里面零编译。它走的是「debootstrap 装上游预编译 deb」，
+> 本项目没有上游二进制源可装（msm89xx 上游 `releases/*/targets/msm89xx/msm8916/packages` 是 404），
+> 所以走 ImageBuilder 这条等价路径。
+
+### 四份缓存
 
 | 缓存 | key 依据 | 省掉什么 | 保留份数 |
 | --- | --- | --- | --- |
+| `ib-msm8916-*` | 分支 + 架构 + tag + 配置指纹 | **整个编译**（82 → 2 min） | 1 |
 | `dl-msm8916-*` | 分支 + tag + 配置指纹 | 下载源码包（7.8 → 1.5 min） | 1 |
 | `owtoolchain-*` | 分支 + tag + 配置指纹 | 主机工具 + 交叉工具链整套构建（~12 min） | 1 |
-| `ccache-msm8916-*` | 分支 + tag + run_id | C 编译 | 2 |
+| `ccache-msm8916-*` | 分支 + tag + run_id | C 编译 | 1 |
 
 key 里必须带**源码 tag + 配置指纹**：源码一更新或配置一改就得换 key，否则旧 stamp 会让 `make`
 跳过编译，产出和源码对不上的固件 —— 这种错要到设备上才暴露，很难查。
 
-`owtoolchain` 的 `restore-keys` **只回到同一个 tag**，不跨 tag 回退：跨 tag 恢复工具链有可能拿到
-过期 stamp，让 `make` 跳过本该重编的部分。上游发新 patch 版时多花 12 分钟冷编一次，比产出错固件划算。
+`ib` 的 `restore-keys` **故意留空**（其它三个都回到同 tag 为止）：IB 里装着某个 tag 编出来的内核和包，
+跨 tag 复用等于拿旧内核打新版本号。上游发新 patch 版时冷编一次，比产出错固件划算。
 
-仓库缓存配额只有 10 GB，三份缓存加起来约 8 GB，`cleanup` job 每次跑完按上表的份数裁剪。
-`ccache -M 5G`（不是 10G）也是这个原因 —— ccache 吃满会把 dl 和工具链挤掉。
+仓库缓存配额只有 10 GB，四份加起来约 7 GB（ib 0.4 + dl 2.7 + 工具链 2.5 + ccache 1.5），
+`cleanup` job 每次跑完按上表的份数裁剪。`ccache -M 3G` 也是这个原因 —— IB 命中时它根本用不上，
+只在「换 tag 冷编」时救一次急，不能让它把 IB / dl / 工具链挤掉。
 
 ### 缓存为什么用 restore + save，而不是 actions/cache
 
@@ -115,9 +161,11 @@ key 里必须带**源码 tag + 配置指纹**：源码一更新或配置一改�
 
 现在拆成显式两步：
 
-- `actions/cache/restore@v5` —— 每个 job 都恢复
+- `actions/cache/restore@v5` —— 需要时恢复
 - `actions/cache/save@v5` —— 挂 `always()`（失败也存）、`continue-on-error: true`（存缓存失败绝不能
-  带走编译成果）、并且**只让首个机型保存**（13 个 job 存同一个 key 等于把同一份东西上传 13 遍）
+  带走编译成果）
+
+IB 命中时这几步全部跳过（`if: steps.ib.outputs.cache-hit != 'true'`），因为那时连源码都不 clone。
 
 ### 内核：锁定源码自带，没有第二种结果
 

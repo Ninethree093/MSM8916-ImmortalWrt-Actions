@@ -1,5 +1,35 @@
 name: Build_imm_高通_8916
 
+# ══════════════════════════════════════════════════════════════════════════
+# 设计（2026-12 重构，参考 MSM8916-Linux-Actions 的分层思路）
+# ══════════════════════════════════════════════════════════════════════════
+# 目标：只构建「最新稳定版」immortalwrt，内核锁定为该稳定版自带的内核。
+#
+# 【版本策略】唯一入口是 config/upstream.conf 里的 SERIES
+#   - setup 用 git ls-remote 取该系列下最大的 patch tag（如 v25.12.2）
+#   - 全流程只用这一个**不可变 tag**，缓存 key 因此跨 run 稳定
+#   - 不再有「分支 / 多个 tag」的手工下拉：分支会漂移，一漂移缓存全废
+#   - 需要临时编别的版本时，dispatch 把 source 填成具体 ref 即可（默认 auto）
+#
+# 【内核策略】不做任何独立选择
+#   - 源码 tag 自带哪个内核就用哪个（25.12 → 6.12，master → 6.18）
+#   - target 声明的版本源码里没有时，**直接失败**，绝不静默换成别的内核
+#   - 这是「内核始终等于稳定版内核」的唯一保证方式：换内核 = 换源码 tag
+#
+# 【时间预算】4 核 ARM runner 实测
+#   冷启动 ≈ 56 min ：准备 3 + 下载 7.8 + 编译 45
+#   缓存热 ≈ 33 min ：准备 3 + 下载 1.5 + 编译 28
+#   所以缓存只做三件事，且都必须是「跨 run 复用」而不是每次写一份新的：
+#     dl（下载源）/ 工具链+host / ccache
+#
+# 【缓存为什么用 restore + save 而不是 actions/cache】
+#   actions/cache 的自动保存在 post 步骤，条件是 success()。
+#   实测 #3：编译成功了，却死在后面的统计步骤上，于是 40 分钟编出来的
+#   工具链缓存一份都没存下来，#4 只能从零再编一遍。
+#   这里拆成 restore + save，save 挂 always()，并且只让「首个机型」存一份
+#   （13 个 job 存同一个 key 等于上传 13 遍）。
+# ══════════════════════════════════════════════════════════════════════════
+
 # Action 版本固定策略（2026-12 统一）：
 #   - GitHub 官方的 actions/* 钉 major（@v7 / @v5）：
 #     上游修 bug 能自动拿到，破坏性变更需要跳 major 才会生效，这是官方推荐做法
@@ -16,21 +46,10 @@ concurrency:
   cancel-in-progress: false
 
 on:
-  # 不再定时触发，只能手动或通过 API 触发
+  # 定时/外部触发时无 inputs，全部走默认值 = 「最新稳定版 + 全机型」，正是想要的
   repository_dispatch:
   workflow_dispatch:
     inputs:
-      source:
-        description: ' ← 选择源码：分支（跟随上游更新）或稳定版 tag（v 开头，出正式版号）'
-        required: true
-        default: openwrt-25.12
-        type: choice
-        options:
-          - openwrt-25.12
-          - master
-          - v25.12.2
-          - v25.12.1
-          - v25.12.0
       device:
         description: ' ← 选择要编译的机型'
         required: true
@@ -51,6 +70,11 @@ on:
           - wf2
           - sp970v11
           - sp970v10
+      source:
+        description: ' ← 源码版本：auto = 自动取最新稳定版 tag（推荐）；也可填 v25.12.2 这样的具体 tag'
+        required: false
+        default: auto
+        type: string
       ssh:
         description: ' ← 选择是否开启 SSH 调试专业人员使用'
         required: false
@@ -68,10 +92,6 @@ on:
 
 env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt
-  # 实际用的分支/tag 由下面的「选择并校验源码」步骤决定（可被 workflow_dispatch 覆盖）
-  REPO_BRANCH: master
-  # 缓存用的分支名：tag 会映射成对应分支（v25.12.2 -> openwrt-25.12），让 tag 和分支共用 ccache/dl 缓存
-  CACHE_BRANCH: master
   FEEDS_CONF: feeds.conf.default
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
@@ -81,19 +101,111 @@ env:
   TZ: Asia/Shanghai
 
 jobs:
-  # 先算出这次要编哪些机型，结果喂给 build 的 matrix（matrix 不能直接读 inputs）
+  # ── 唯一的「大脑」：解析版本 + 解析机型 ────────────────────────────────
+  # 版本只在这里解析一次，结果通过 outputs 下发给所有 job。
+  # 每个 job 各解析一遍的话，一旦上游在 run 期间打了新 tag，
+  # 不同 job 会拿到不同版本，产出和缓存全对不上。
   setup:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     outputs:
-      devices: ${{ steps.gen.outputs.devices }}
-      list: ${{ steps.gen.outputs.list }}
+      source: ${{ steps.v.outputs.source }}
+      branch: ${{ steps.v.outputs.branch }}
+      series: ${{ steps.v.outputs.series }}
+      kernel_hint: ${{ steps.v.outputs.kernel_hint }}
+      devices: ${{ steps.d.outputs.devices }}
+      list: ${{ steps.d.outputs.list }}
+      leader: ${{ steps.d.outputs.leader }}
+      count: ${{ steps.d.outputs.count }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: 解析要编译的机型
-        id: gen
+      - name: 解析源码版本
+        id: v
         run: |
+          set -eu
+
+          # 稳定版系列：只构建这一系列的最新 patch 版
+          SERIES=""
+          if [ -f config/upstream.conf ]; then
+            SERIES=$(sed -n 's/^SERIES=//p' config/upstream.conf | tr -d ' \r"' | head -1)
+          fi
+          if [ -z "$SERIES" ]; then
+            echo "::error::config/upstream.conf 里没有 SERIES=<major.minor>"
+            exit 1
+          fi
+          case "$SERIES" in
+          [0-9]*.[0-9]*) : ;;
+          *) echo "::error::SERIES 格式不对（要 25.12 这种）：$SERIES"; exit 1 ;;
+          esac
+          echo "跟踪稳定版系列: $SERIES"
+
+          SRC="${{ inputs.source }}"
+          [ -n "$SRC" ] || SRC="auto"
+
+          if [ "$SRC" = "auto" ]; then
+            # --refs 去掉 ^{} 解引用行，只留真正的 tag 名
+            TAG=$(git ls-remote --tags --refs "$REPO_URL" "v${SERIES}.*" 2>/dev/null \
+                  | sed 's#.*refs/tags/##' \
+                  | grep -E "^v${SERIES}\.[0-9]+$" \
+                  | sort -V | tail -1 || true)
+            if [ -z "$TAG" ]; then
+              echo "::error::上游找不到 v${SERIES}.x 的稳定版 tag。"
+              echo "::error::可能原因：系列号写错，或上游还没发这一系列。"
+              echo "--- 上游最近的 tag ---"
+              git ls-remote --tags --refs "$REPO_URL" 2>/dev/null \
+                | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                | sort -V | tail -10 | sed 's/^/  - /' || true
+              exit 1
+            fi
+            echo "→ auto 解析到最新稳定版: $TAG"
+          else
+            TAG="$SRC"
+            echo "→ 使用指定版本: $TAG"
+            if ! git ls-remote --exit-code --heads "$REPO_URL" "$TAG" >/dev/null 2>&1 \
+               && ! git ls-remote --exit-code --tags "$REPO_URL" "$TAG" >/dev/null 2>&1; then
+              echo "::error::immortalwrt 仓库里没有分支或 tag「$TAG」"
+              echo "--- 可用稳定版 tag（最近 10 个）---"
+              git ls-remote --tags --refs "$REPO_URL" 2>/dev/null \
+                | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                | sort -V | tail -10 | sed 's/^/  - /' || true
+              exit 1
+            fi
+          fi
+
+          # 缓存与 feeds 用的分支名：tag 映射成同名分支（v25.12.2 -> openwrt-25.12）
+          case "$TAG" in
+          v[0-9]*)
+            _ver=$(printf '%s' "$TAG" | sed -E 's/^v([0-9]+\.[0-9]+).*/\1/')
+            [ -n "$_ver" ] && BRANCH="openwrt-$_ver" || BRANCH="$TAG"
+            ;;
+          *) BRANCH="$TAG" ;;
+          esac
+
+          # 24.10 已移除支持：msm89xx target 在 6.6 内核下会被 defconfig 整体裁掉
+          case "$BRANCH" in
+          openwrt-24.10*|v24.10.*)
+            echo "::error::不再支持 24.10（$TAG）：msm89xx target 与 6.6 内核不兼容"
+            exit 1
+            ;;
+          esac
+
+          echo "source=$TAG"     >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH"  >> "$GITHUB_OUTPUT"
+          echo "series=$SERIES"  >> "$GITHUB_OUTPUT"
+
+          # 只做「提示」，真正的内核版本在 build 里用源码树判定（要 clone 才能看）
+          echo "kernel_hint=$SERIES 系列自带的内核" >> "$GITHUB_OUTPUT"
+
+          echo "✓ immortalwrt@$TAG（feeds/缓存按 $BRANCH 复用）"
+
+      - name: 解析要编译的机型
+        id: d
+        run: |
+          set -eu
           # 机型清单直接从 config/devices/ 派生，不再维护一份 ALL_DEVICES，
           # 避免「加了机型文件但忘了改 env」这种漂移。
           ALL=$(ls config/devices/*.config 2>/dev/null | xargs -n1 basename | sed 's/\.config$//' | sort)
@@ -124,23 +236,50 @@ jobs:
           [ -n "$OUT" ] || { echo "::error::没有解析出任何机型"; exit 1; }
 
           COUNT=$(echo "$OUT" | wc -w)
+          # 首个机型负责「存缓存」：13 个 job 存同一个 key 等于上传 13 遍
+          LEADER=$(echo $OUT | awk '{print $1}')
           JSON=$(printf '%s\n' $OUT | sed 's/^/"/; s/$/"/' | tr '\n' ',')
           JSON="${JSON%,}"
-          echo "list=$OUT" >> "$GITHUB_OUTPUT"
-          echo "devices=[$JSON]" >> "$GITHUB_OUTPUT"
-          echo "✓ 本次编译 $COUNT 个机型: $OUT"
 
+          echo "list=$OUT"            >> "$GITHUB_OUTPUT"
+          echo "devices=[$JSON]"      >> "$GITHUB_OUTPUT"
+          echo "leader=$LEADER"       >> "$GITHUB_OUTPUT"
+          echo "count=$COUNT"         >> "$GITHUB_OUTPUT"
+          echo "✓ 本次编译 $COUNT 个机型: $OUT（缓存由 $LEADER 负责保存）"
+
+      - name: 本次构建概要
+        run: |
+          {
+            echo "## 本次构建"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 源码 | \`immortalwrt@${{ steps.v.outputs.source }}\` |"
+            echo "| feeds / 缓存分支 | \`${{ steps.v.outputs.branch }}\` |"
+            echo "| 稳定版系列 | \`${{ steps.v.outputs.series }}\` |"
+            echo "| 机型数 | ${{ steps.d.outputs.count }} |"
+            echo "| 机型 | \`${{ steps.d.outputs.list }}\` |"
+            echo "| 缓存保存者 | \`${{ steps.d.outputs.leader }}\` |"
+            echo ""
+            echo "> 内核版本由源码 tag 自带，构建时会打印实际使用的版本。"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
+
+  # ── 构建：按机型并行 ──────────────────────────────────────────────────
+  # 保持 matrix 并行是刻意的：13 个机型的墙钟时间 ≈ 最慢那个 job，
+  # 而不是 13 倍。串行化（工具链 job -> 镜像 matrix）反而更慢，
+  # 因为要等工具链 job 跑完才轮到镜像 job。
   build:
     needs: setup
     runs-on: ${{ inputs.runner == 'x86' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
-    # arm64 runner 是原生 arm64：OpenWrt 是交叉编译（x86 上也是原生跑交叉编译器，
-    # 没有 QEMU），所以换 arm 不会像 Debian rootfs 那样有数量级提升，
-    # 主要是省掉跨架构的那点损耗。真慢的话切回 x86 就行，一条下拉。
-    # 正常一次全量编译 1.5~2 小时；失败回退到 -j8 V=s 会更久，给到 5h50m（GitHub 上限 6h）
-    timeout-minutes: 350
+    # 正常一次全量编译 1.5~2 小时；失败回退到 -j1 续跑会更久，给到 5h30m（GitHub 上限 6h）
+    timeout-minutes: 330
     permissions:
        contents: write
        actions: write
+    env:
+      # 版本信息全部来自 setup，本 job 内不再解析
+      REPO_BRANCH: ${{ needs.setup.outputs.source }}
+      CACHE_BRANCH: ${{ needs.setup.outputs.branch }}
     strategy:
       fail-fast: false
       matrix:
@@ -150,52 +289,11 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
 
-    # 秒级前置校验，放在最前面：覆盖层写错了不值得等两小时才发现
+    # 秒级前置校验，放在最前面：覆盖层写错了不值得等一小时才发现
     - name: 校验 files-8916 覆盖层
       run: |
         chmod +x ./scripts/check-files-overlay.sh
         ./scripts/check-files-overlay.sh
-
-    - name: 选择并校验源码
-      run: |
-        # 一个下拉同时管分支和稳定版 tag；定时触发时无 inputs，回落到 master
-        BR="${{ inputs.source }}"
-        [ -n "$BR" ] || BR="master"
-
-        # 24.10 已移除支持：msm89xx target 在 24.10 的 6.6 内核下会被 defconfig 整体裁掉
-        # （.config 里没有 CONFIG_TARGET_msm89xx=y），与其编到一半报错，不如这里直接拦下。
-        case "$BR" in
-        openwrt-24.10*|v24.10.*)
-          echo "::error::已不再支持 24.10（$BR）：msm89xx target 与 6.6 内核不兼容，请改用 openwrt-25.12 或 master"
-          exit 1
-          ;;
-        esac
-
-        echo "immortalwrt 仓库: $REPO_URL"
-        echo "选用的源码: $BR"
-        if ! git ls-remote --exit-code --heads "$REPO_URL" "$BR" >/dev/null 2>&1 \
-           && ! git ls-remote --exit-code --tags "$REPO_URL" "$BR" >/dev/null 2>&1; then
-          echo "::error::immortalwrt 仓库里没有分支或 tag「$BR」。可选项如下："
-          echo "--- 分支 ---"
-          git ls-remote --heads "$REPO_URL" | sed 's#^.*refs/heads/#  - #' | sort -u
-          echo "--- 稳定版 tag（最近 10 个）---"
-          git ls-remote --tags "$REPO_URL" | sed 's#^.*refs/tags/##; s#\^{}$##' | sort -V -u | tail -10 | sed 's#^#  - #'
-          exit 1
-        fi
-
-        # tag 映射成分支名，让 tag 构建复用分支的 ccache/dl 缓存
-        CACHE="$BR"
-        case "$BR" in
-        v[0-9]*)
-          _ver=$(printf '%s' "$BR" | sed -E 's/^v([0-9]+\.[0-9]+).*/\1/')
-          [ -n "$_ver" ] && CACHE="openwrt-$_ver"
-          ;;
-        esac
-
-        echo "REPO_BRANCH=$BR" >> "$GITHUB_ENV"
-        echo "CACHE_BRANCH=$CACHE" >> "$GITHUB_ENV"
-        echo "✓ 将使用 immortalwrt@$BR（缓存按 $CACHE 复用）"
-
 
     - name: Show hardware info
       run: |
@@ -269,7 +367,7 @@ jobs:
       working-directory: /mnt
       run: |
         df -hT $PWD
-        echo "克隆 $REPO_URL 分支 $REPO_BRANCH"
+        echo "克隆 $REPO_URL 版本 $REPO_BRANCH"
         git clone $REPO_URL -b $REPO_BRANCH openwrt
         ln -sf /mnt/openwrt $GITHUB_WORKSPACE/openwrt
         echo "HEAD: $(git -C /mnt/openwrt rev-parse --short HEAD) ($(git -C /mnt/openwrt log -1 --format=%cd --date=short))"
@@ -277,37 +375,64 @@ jobs:
         git -C /mnt/openwrt log -10 --oneline --no-merges
 
     # 必须在 DIY_P1 之前：DIY_P1 会把 msm89xx target 的 target/linux/generic/kernel-7.3 拷进来，
-    # 之后就分不清哪些内核是分支原生的、哪些是 target 自带的。
-    # 不再提供手动内核选项：永远用分支/tag 自带的内核（master=6.18、25.12=6.12）。
-    - name: 解析内核版本（用源码自带）
+    # 之后就分不清哪些内核是源码原生的、哪些是 target 自带的。
+    #
+    # 内核版本 = 源码自带的内核，不做任何独立选择。这是「内核始终等于稳定版内核」
+    # 的唯一保证方式：要换内核就换源码 tag。
+    # 取法：target 声明的版本源码里有 → 用它；没有 → 取源码自带、且覆盖层有
+    # config-<ver> 支持的最新版；都不满足 → 直接失败，绝不静默换内核。
+    - name: 解析内核版本（锁定稳定版自带内核）
       id: kver
       working-directory: /mnt/openwrt
       run: |
-        TARGET_MK="$GITHUB_WORKSPACE/scripts/msm89xx/target/linux/msm89xx/Makefile"
-        TARGET_KP=$(sed -n 's/^KERNEL_PATCHVER:= *//p' "$TARGET_MK")
+        set -eu
+        WS="$GITHUB_WORKSPACE/scripts/msm89xx/target/linux/msm89xx"
+        TARGET_KP=$(sed -n 's/^KERNEL_PATCHVER:= *//p' "$WS/Makefile" | tr -d ' \r')
         echo "msm89xx target 默认要求: ${TARGET_KP:-unknown}"
 
         AVAIL=$(ls target/linux/generic/kernel-* 2>/dev/null \
                   | sed 's#.*/kernel-##' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tr '\n' ' ')
         echo "源码 $REPO_BRANCH 自带的内核: ${AVAIL:-（无）}"
 
+        SUPPORTED=$(ls "$WS"/config-* 2>/dev/null \
+                      | sed 's#.*/config-##' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tr '\n' ' ')
+        echo "覆盖层已适配的内核: ${SUPPORTED:-（无）}"
+
         PICK=""
-        case " $AVAIL " in *" $TARGET_KP "*) PICK="$TARGET_KP" ;; esac
-        if [ -n "$PICK" ]; then
-          echo "→ 源码支持 target 要求的 $PICK，直接用它"
+        # 1) target 声明的版本，源码自带且覆盖层适配 → 最优
+        case " $AVAIL " in
+        *" $TARGET_KP "*)
+          case " $SUPPORTED " in
+          *" $TARGET_KP "*) PICK="$TARGET_KP" ;;
+          esac
+          ;;
+        esac
+
+        # 2) 退而求其次：源码自带 ∩ 覆盖层适配 里最新的
+        if [ -z "$PICK" ]; then
+          for v in $(echo $AVAIL | tr ' ' '\n' | sort -Vr); do
+            case " $SUPPORTED " in
+            *" $v "*) PICK="$v"; break ;;
+            esac
+          done
+        fi
+
+        if [ -z "$PICK" ]; then
+          echo "::error::无法为源码 $REPO_BRANCH 选定内核。"
+          echo "::error::源码自带: ${AVAIL:-（无）}；覆盖层适配: ${SUPPORTED:-（无）}；target 要求: ${TARGET_KP:-（无）}"
+          echo "::error::需要先给 scripts/msm89xx/target/linux/msm89xx/ 补上对应内核的 config-<ver> 与 patches-<ver>。"
+          exit 1
+        fi
+
+        if [ "$PICK" != "$TARGET_KP" ]; then
+          echo "→ target 要求 $TARGET_KP，源码自带 $PICK，使用源码的 $PICK（= 该稳定版内核）"
         else
-          PICK=$(echo $AVAIL | tr ' ' '\n' | tail -1)
-          if [ -n "$PICK" ]; then
-            echo "→ 源码没有 $TARGET_KP，改用自带的最新内核: $PICK"
-          else
-            PICK="$TARGET_KP"
-            echo "→ 源码里没找到任何 kernel-* 元数据，回落 target 默认: $PICK"
-          fi
+          echo "→ 使用 target 要求、源码自带的 $PICK"
         fi
 
         echo "KERNEL_PATCHVER=$PICK" >> "$GITHUB_ENV"
         echo "KERNEL_PATCHVER=$PICK" >> "$GITHUB_OUTPUT"
-        echo "✓ 本次编译使用内核 $PICK"
+        echo "✓ 本次编译使用内核 $PICK（来自源码 $REPO_BRANCH，非手工指定）"
 
     - name: Load custom DIY_P1_SH
       run: |
@@ -330,7 +455,6 @@ jobs:
           echo "✅ 内核 $KP 的版本/哈希文件存在"
         else
           echo "::error::找不到 kernel-$KP 的版本/哈希文件，make 阶段会报 Missing kernel version。"
-          echo "::error::请改用源码自带的内核版本后重跑。"
           exit 1
         fi
 
@@ -360,6 +484,7 @@ jobs:
 
     # 机型配置 = config/base.config（13 个机型共用）+ config/devices/<机型>.config（8 行增量）。
     # 拼接顺序不能反：kconfig 后出现的赋值覆盖先出现的。
+    #
     # 上游 golang-bootstrap 里的 go1.4 引导编译器不支持 arm64 宿主机：
     #   BOOTSTRAP_GO_VALID_OS_ARCH 只有 linux/386、linux/amd64、linux/arm(32位)，
     #   make 会直接 $(error) "go-bootstrap cannot be installed on linux/arm64"。
@@ -435,14 +560,24 @@ jobs:
         cd openwrt
         make defconfig V=s
 
-    - name: Cache ccache
-      uses: actions/cache@v5
+    # ── 三份缓存 ────────────────────────────────────────────────────────
+    # key 一律带「源码 tag + 配置指纹」：
+    #   源码一更新就必须换 key，否则旧 stamp 会让 make 跳过编译，
+    #   产出和源码对不上的固件（这种错误在设备上才暴露，很难查）。
+    # tag 不可变 → 同一个 tag 反复跑 key 不变 → 第 2 次起必命中。
+
+    - name: 恢复 ccache 缓存
+      continue-on-error: true
+      id: cc
+      uses: actions/cache/restore@v5
       with:
         path: /mnt/openwrt/.ccache
-        key: ccache-msm8916-${{ env.CACHE_BRANCH }}-${{ runner.arch }}-${{ github.run_id }}
+        # ccache 要持续累积，所以 key 带 run_id：每轮存一份新的，
+        # restore-keys 总能捞到上一轮那份。
+        key: ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ github.run_id }}
         restore-keys: |
-          ccache-msm8916-${{ env.CACHE_BRANCH }}-${{ runner.arch }}-
-          ccache-msm8916-
+          ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+          ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
 
     - name: Setup ccache
       run: |
@@ -453,7 +588,8 @@ jobs:
        echo "CCACHE_DIR=/mnt/openwrt/.ccache" >> "$GITHUB_ENV"
        echo "CCACHE_BASEDIR=/mnt/openwrt" >> "$GITHUB_ENV"
        echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
-       ccache -M 10G
+       # 5G 而不是 10G：仓库缓存配额只有 10 GB，ccache 吃满会把 dl 和工具链挤掉
+       ccache -M 5G
        ccache -o compression=true
        ccache -o compression_level=1
        ccache -o inode_cache=false
@@ -461,26 +597,23 @@ jobs:
        ccache -o sloppiness=file_stat_matches,include_file_ctime,include_file_mtime,time_macros,pch_defines
        ccache -p | grep -E "max_size|cache_dir"
 
-       # 工具链缓存的 key 要带「源码提交号 + 配置指纹」：
-       # 源码一更新就必须换 key，否则旧 stamp 会让 make 跳过编译，
-       # 产出和源码对不上的固件（这种错误在设备上才暴露，很难查）。
-       SRC_SHA=$(git -C /mnt/openwrt rev-parse HEAD 2>/dev/null || echo nosrc)
-       CFG_HASH=$(sha256sum "$GITHUB_WORKSPACE/config/base.config" | cut -c1-16)
-       echo "SRC_SHA=$SRC_SHA" >> "$GITHUB_ENV"
-       echo "CFG_HASH=$CFG_HASH" >> "$GITHUB_ENV"
-       echo "✓ 源码 ${SRC_SHA:0:12} 配置指纹 $CFG_HASH"
-
     # 主机工具与交叉工具链是 13 个机型完全共用的（只有最后打镜像才分机型），
-    # 所以一份缓存能被所有 job 复用。kmods 构建实测这一步要 32 分钟，
+    # 一份缓存能被所有 job 复用。实测这一步冷编要 10~15 分钟，
     # 缓存命中后 make 看到 stamp 齐全会直接跳过。
     #
     # 只缓存 host / toolchain 两层，不含 build_dir/target-*：
-    # 后者体积太大（GB 级），13 个 job 各下一遍不划算，等单 job 合并构建再上。
+    # 后者体积太大（GB 级），13 个 job 各下一遍不划算。
     # key 里必须带 runner.arch：x86 上编出的 staging_dir/toolchain-* 是 x86_64 的
     # 宿主机二进制，restore 到 arm64 上会让整个工具链变成「能跑但架构不对」的垃圾，
     # 报错五花八门（Exec format error / 找不到 crt1.o）。两种架构各存一份。
-    - name: Cache 工具链与主机工具
-      uses: actions/cache@v5
+    #
+    # restore-keys 只回到「同源码 tag」为止，不跨 tag 回退：
+    # 跨 tag 恢复工具链有可能拿到过期的 stamp，让 make 跳过本该重编的部分。
+    # 上游发新 patch 版时多花 10 分钟冷编一次，比产出错固件划算。
+    - name: 恢复工具链与主机工具缓存
+      continue-on-error: true
+      id: owt
+      uses: actions/cache/restore@v5
       with:
         path: |
           /mnt/openwrt/staging_dir/host
@@ -489,9 +622,22 @@ jobs:
           /mnt/openwrt/build_dir/host
           /mnt/openwrt/build_dir/hostpkg
           /mnt/openwrt/build_dir/toolchain-*
-        key: owtoolchain-${{ env.CACHE_BRANCH }}-${{ runner.arch }}-${{ env.SRC_SHA }}-${{ env.CFG_HASH }}
+        key: owtoolchain-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config', 'scripts/msm89xx/toolchain/**', 'diy-part1.sh', 'diy-part2.sh') }}
         restore-keys: |
-          owtoolchain-${{ env.CACHE_BRANCH }}-${{ runner.arch }}-${{ env.SRC_SHA }}-
+          owtoolchain-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+
+    # dl 是下载源缓存，只省下载时间（实测 7.8 分钟 → 1.5 分钟）。
+    # 下载物按哈希寻址，跨源码复用是安全的，所以 restore-keys 可以放宽到分支级。
+    - name: 恢复下载源缓存
+      continue-on-error: true
+      id: dl
+      uses: actions/cache/restore@v5
+      with:
+        path: /mnt/openwrt/dl
+        key: dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config') }}
+        restore-keys: |
+          dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+          dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
 
     - name: 查看 openwrt 目录并校验配置
       run: |
@@ -501,8 +647,7 @@ jobs:
         echo "--- 目标 ---"
         grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)=' openwrt/.config || true
         if ! grep -q '^CONFIG_TARGET_msm89xx=y' openwrt/.config; then
-          echo "::error::defconfig 之后 .config 里没有 CONFIG_TARGET_msm89xx=y，说明分支 $REPO_BRANCH 与 msm89xx target 不匹配（目标被裁掉了）。"
-          echo "::error::请改用 master 分支重试。"
+          echo "::error::defconfig 之后 .config 里没有 CONFIG_TARGET_msm89xx=y，说明源码 $REPO_BRANCH 与 msm89xx target 不匹配（目标被裁掉了）。"
           exit 1
         fi
         echo "✅ .config 仍是 msm89xx 目标"
@@ -517,16 +662,13 @@ jobs:
          ${{ github.workspace }}/openwrt/feeds.conf.default
        include-hidden-files: true
 
-    # 不再缓存 openwrt/dl：这份缓存有 2.7 GB，只省下约 7 分钟下载，
-    # 但每次都要恢复+保存，还出现过同一个 key 存了两份（2222MB 和 2700MB），
-    # 白白吃掉 4.9 GB 配额并让缓存总数逼近 10 GB 上限。直接每次重新下载更稳。
     - name: Download package
       run: |
         cd openwrt
         df -h . || true
-        # 不再用 output=$(...) 全量捕获：包多时输出能到几十 MB，既占内存又把日志吞掉，
-        # 一旦 runner 中途挂了什么线索都留不下。改成写文件 + 只打尾部。
-        make download -j$(nproc) -k > /tmp/dl.log 2>&1 || echo "::warning::make download 有失败项（下面只展示尾部，完整日志见 /tmp/dl.log）"
+        # -j16 而不是 -j$(nproc)：下载是网络 IO，不是 CPU，4 核用 -j4 会白白空转
+        # 不用 output=$(...) 全量捕获：包多时输出能到几十 MB，既占内存又把日志吞掉
+        make download -j16 -k > /tmp/dl.log 2>&1 || echo "::warning::make download 有失败项（下面只展示尾部，完整日志见 /tmp/dl.log）"
         echo "===== download 日志尾部 ====="
         tail -40 /tmp/dl.log || true
         if grep -qiE "Hash verification failed|checksum mismatch" /tmp/dl.log; then
@@ -535,6 +677,16 @@ jobs:
         fi
         df -h . || true
       shell: bash
+
+    # 下载完立刻存，不等编译：编译失败时这份缓存也保住了。
+    # continue-on-error：存缓存失败（配额满 / key 已存在 / 网络抖）绝不能带走编译成果。
+    - name: 保存下载源缓存（仅首个机型）
+      if: always() && matrix.device == needs.setup.outputs.leader && steps.dl.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: /mnt/openwrt/dl
+        key: ${{ steps.dl.outputs.cache-primary-key }}
 
     - name: 补丁应用预检
       run: |
@@ -549,27 +701,31 @@ jobs:
         echo "===== ccache BEFORE ====="
         ccache --show-stats
 
-
         T0=$(date +%s)
         echo -e "$(nproc) thread compile"
 
+        # tee 保留实时日志（出问题时 GitHub 页面上看得到），同时留一份给失败摘要用。
+        # PIPESTATUS[0] 才是 make 的退出码，直接看 $? 会被 tee 的结果骗到。
         set +e
-        make -j$(nproc)
-        BUILD_EXIT=$?
+        make -j$(nproc) 2>&1 | tee /tmp/build.log
+        BUILD_EXIT=${PIPESTATUS[0]}
         set -e
 
         if [ $BUILD_EXIT -ne 0 ]; then
-          echo "⚠️ 并行编译失败，切换到详细模式..."
+          echo ""
+          echo "===== 失败摘要 ====="
+          grep -nE '^\s*\*\*\*|Error [0-9]+$|ERROR: ' /tmp/build.log 2>/dev/null | tail -40 || true
+          echo ""
+          echo "⚠️ 并行编译失败，用 -j1 续跑以拿到完整错误（已编好的部分不会重做）..."
           set +e
-          make -j8 V=s
+          make -j1 V=s
           VERBOSE_EXIT=$?
           set -e
           [ $VERBOSE_EXIT -ne 0 ] && exit $VERBOSE_EXIT
-          echo "✅ 详细模式编译成功"
+          echo "✅ 续跑编译成功"
         else
           echo "✅ 并行编译成功"
         fi
-
 
         T1=$(date +%s)
         D=$(( T1 - T0 ))
@@ -604,7 +760,7 @@ jobs:
     # 纯统计，绝不参与成败判定：continue-on-error + set +e + 结尾 exit 0 三重保险。
     # #2 就是被这一步带崩的 —— 路径写成了 /mnt/openwrt，而本仓库的 openwrt 就在工作目录下，
     # 一个目录都不存在，du 最后返回 2，bash -e 直接判失败，前面 56 分钟的编译成果全丢。
-    - name: 构建体积统计
+    - name: 构建体积统计与磁盘占用
       if: (!cancelled())
       continue-on-error: true
       run: |
@@ -615,7 +771,8 @@ jobs:
           echo ""
           echo "| 目录 | 大小 |"
           echo "| --- | --- |"
-          for pat in openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
+          for pat in openwrt/dl openwrt/.ccache \
+                     openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
                      'openwrt/staging_dir/toolchain-*' \
                      openwrt/build_dir/host openwrt/build_dir/hostpkg \
                      'openwrt/build_dir/toolchain-*' 'openwrt/build_dir/target-*' \
@@ -631,10 +788,8 @@ jobs:
         echo "--- 汇总 ---"
         timeout 180 du -sh openwrt/staging_dir openwrt/build_dir 2>/dev/null || true
         df -hT / | tail -2 || true
+        df -hT || true
         exit 0
-    - name: df -hT
-      if: (!cancelled())
-      run: df -hT
 
     - name: Upload bin directory
       uses: actions/upload-artifact@v7
@@ -709,6 +864,33 @@ jobs:
       with:
         name: OpenWrt_firmware_${{ matrix.device }}
         path: ${{ env.FIRMWARE }}
+
+    # 放在最后、挂 always()：编译失败也要把工具链存下来。
+    # 这是本次重构最实在的一处修复 —— 以前用 actions/cache 的自动保存，
+    # 它的 post 步骤条件是 success()，#3 编译成功后死在统计步骤上，
+    # 40 分钟编出来的工具链一个字都没存，下次只能从零再来。
+    # 只让首个机型存：13 个 job 存同一个 key 等于把同一份东西上传 13 遍。
+    - name: 保存工具链与 ccache 缓存（仅首个机型）
+      if: always() && matrix.device == needs.setup.outputs.leader && steps.owt.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: |
+          /mnt/openwrt/staging_dir/host
+          /mnt/openwrt/staging_dir/hostpkg
+          /mnt/openwrt/staging_dir/toolchain-*
+          /mnt/openwrt/build_dir/host
+          /mnt/openwrt/build_dir/hostpkg
+          /mnt/openwrt/build_dir/toolchain-*
+        key: ${{ steps.owt.outputs.cache-primary-key }}
+
+    - name: 保存 ccache（仅首个机型）
+      if: always() && matrix.device == needs.setup.outputs.leader
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: /mnt/openwrt/.ccache
+        key: ${{ steps.cc.outputs.cache-primary-key }}
 
   # 所有机型都编完之后统一发布。
   # 以前是 13 个 job 各自调 release-action 抢同一个 tag，能不能全传上去看运气；
@@ -809,14 +991,15 @@ jobs:
     - name: 生成 Release 说明
       id: tag
       run: |
-        BR="${{ inputs.source }}"
-        [ -n "$BR" ] || BR="master"
+        # 版本来自 setup 的解析结果，不再读 inputs（repository_dispatch 下没有 inputs）
+        BR="${{ needs.setup.outputs.source }}"
+        [ -n "$BR" ] || BR="unknown"
         BR_TAG="${BR//\//-}"
 
         echo "release_tag=MSM8916-${BR_TAG}-$(date +%Y.%m.%d)-V${{ github.run_number }}" >> $GITHUB_OUTPUT
         echo "release_name=MSM8916-${BR_TAG}-$(date +%Y.%m.%d-%H%M)" >> $GITHUB_OUTPUT
 
-        # tag 构建 = 正式版，分支构建 = 快照
+        # tag 构建 = 正式版，分支构建 = 快照（source 手动填分支时的兜底）
         case "$BR" in
           v[0-9]*) KIND="稳定版 ${BR#v}" ;;
           *)       KIND="快照版 ${BR}" ;;
@@ -832,7 +1015,7 @@ jobs:
           echo "- 编译时间: $(date +'%Y-%m-%d %H:%M:%S')"
           echo "- 版本: $KIND"
           echo "- 源码: https://github.com/immortalwrt/immortalwrt @ ${BR}"
-          echo "- 内核: ${KVER:-unknown}"
+          echo "- 内核: ${KVER:-unknown}（源码自带，未做任何替换）"
           echo "- 管理地址: 192.168.10.1"
           echo "- 默认用户 root，默认密码为空"
           echo ""
@@ -926,7 +1109,7 @@ jobs:
         draft: false
         prerelease: false
 
-  # 清理与发布解耦：即使因为构建失败而没有发布，旧 run 和旧 ccache 也要照常清。
+  # 清理与发布解耦：即使因为构建失败而没有发布，旧 run 和旧缓存也要照常清。
   # 这两步以前挂在 publish 里，publish 一旦跳过就永远不清，缓存会顶到 10 GB 上限。
   cleanup:
     needs: [setup]
@@ -936,7 +1119,7 @@ jobs:
     permissions:
       actions: write
     steps:
-    # 删除旧 run 和旧 ccache 以前写在每个机型 job 里，13 个 job 并发打同一个 API，
+    # 删除旧 run 以前写在每个机型 job 里，13 个 job 并发打同一个 API，
     # 各自按 per_page=100 的窗口算「哪些该删」，既浪费又容易互相踩。放到这里只跑一次。
     - name: Delete old workflow runs via GitHub API
       if: always()
@@ -967,19 +1150,23 @@ jobs:
           done
         fi
 
-    # ccache 的 key 带 run_id，所以每次构建都会新增一份（约 0.4~0.8 GB），
-    # 不清理的话很快撞上仓库 10 GB 缓存上限，导致旧缓存被随机淘汰。
+    # 仓库缓存配额只有 10 GB，三份缓存必须一起算账：
+    #   dl         ~2.7 GB × 1
+    #   工具链      ~2.5 GB × 1
+    #   ccache     ~1.5 GB × 2
+    # 合计约 8 GB。留 1 份 dl / 工具链是因为它们跟「源码 tag」绑定，
+    # 同一个 tag 内多留几份没有意义；ccache 要跨轮累积所以留 2 份。
     # 固件缓存和 kmod 缓存分开计数，避免 kmod 把又小又贵的固件缓存挤掉。
-    - name: 清理旧 ccache 缓存
+    - name: 清理旧缓存
       if: always()
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        KEEP_CCACHE: 3
       run: |
         CACHES=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
           "https://api.github.com/repos/${{ github.repository }}/actions/caches?per_page=100")
-        for PREFIX in "ccache-msm8916-" "kmod-ccache-msm8916-"; do
-          DEL_IDS=$(echo "$CACHES" | jq -r --argjson keep "$KEEP_CCACHE" --arg p "$PREFIX" '
+        prune() {
+          prefix="$1"; keep="$2"
+          ids=$(echo "$CACHES" | jq -r --argjson keep "$keep" --arg p "$prefix" '
             [.actions_caches[]
               | select(.key | startswith($p))
               | {id, created_at}]
@@ -987,13 +1174,17 @@ jobs:
             | .[:-$keep]
             | .[].id
           ' 2>/dev/null || true)
-          if [[ -z "$DEL_IDS" ]]; then
-            echo "前缀 $PREFIX：无需清理"
+          if [[ -z "$ids" ]]; then
+            echo "前缀 $prefix：无需清理"
           else
-            echo "$DEL_IDS" | while read cid; do
-              echo "删除缓存 $cid（$PREFIX）"
+            echo "$ids" | while read cid; do
+              echo "删除缓存 $cid（$prefix，保留最新 $keep 份）"
               curl -s -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
                 "https://api.github.com/repos/${{ github.repository }}/actions/caches/$cid"
             done
           fi
-        done
+        }
+        prune "ccache-msm8916-"   2
+        prune "kmod-ccache-msm8916-" 2
+        prune "dl-msm8916-"       1
+        prune "owtoolchain-"      1

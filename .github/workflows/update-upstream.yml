@@ -1,45 +1,41 @@
-name: Update_upstream_source
+name: Watch_upstream
 
-# 跟随上游 immortalwrt/immortalwrt：把两个构建工作流 inputs.source.options
-# 里那份硬编码的稳定版 tag 列表对齐到上游最新。
+# 上游稳定版监视器（替代原来的「对齐 source 下拉」）。
 #
-# 为什么需要：
-#   v25.12.0 / v25.12.1 / v25.12.2 这串 tag 在 Build_imm_高通_8916.yml 和
-#   Build_kmods_msm8916.yml 里各写一份。上游发 v25.12.3 时要改两处，漏一处就
-#   出现「固件能编新 tag、kmods 下拉里没有」这种半残状态。
+# 为什么改：
+#   以前 Build_imm / Build_kmods 各有一份硬编码的稳定版 tag 下拉，这个工作流
+#   负责把两份下拉改成一样的。2026-12 重构后下拉整个去掉了 —— 版本由
+#   config/upstream.conf 的 SERIES 决定、setup 里用 ls-remote 自动取最新 patch，
+#   所以「对齐下拉」这件事从根上不存在了。
 #
-# 只管 tag，不管分支：
-#   新分支要不要进下拉，取决于它的内核版本和 target 兼不兼容（参考适配实录
-#   4.1 #15：openwrt-24.10 只有 6.6 内核，defconfig 会把 msm89xx target 裁掉）。
-#   这种事没法自动判定，所以新分支只报告 + ::warning::，由人确认后手工加。
-#   已经在下拉里的分支原样保留。
+# 现在它只做三件事，全部是只读：
+#   1. 报告 SERIES 系列下最新的稳定版 tag
+#   2. 报告这个 tag「构建过没有」（查有没有对应的 Release）
+#   3. 报告这个 tag 的内核和 msm89xx target 兼不兼容（不兼容就别浪费一次构建）
+#   只有显式要它触发（或 config/upstream.conf 里 AUTO_BUILD=1）才会去 dispatch。
 #
-# 默认只报告；手动触发勾 apply 才改文件并提交。
-# 定时任务只报告不提交 —— 改的是编译入口，让人看一眼再决定更稳妥。
+# 什么时候需要人看：
+#   - 上游发了比 SERIES 更新的系列（例如 25.12 -> 26.03）：需要人确认内核适配
+#   - 最新 tag 的内核在 scripts/msm89xx/target/linux/msm89xx/config-* 里找不到
 
 on:
   workflow_dispatch:
     inputs:
-      apply:
-        description: ' ← 真正改写工作流里的 source 选项并提交（不勾 = 只看报告）'
+      dispatch:
+        description: ' ← 立刻触发一次固件构建（AUTO_BUILD=1 时定时任务也会自动触发）'
         required: false
         default: false
         type: boolean
-      max_tags:
-        description: ' ← 下拉里保留最近几个稳定版 tag'
-        required: false
-        default: '3'
-        type: string
   schedule:
     # 每周一 03:00 UTC（北京 11:00）。上游打 patch 版基本是这个节奏。
     - cron: '0 3 * * 1'
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
+  actions: write
 
 concurrency:
-  group: update-upstream-source
+  group: watch-upstream
   cancel-in-progress: false
 
 jobs:
@@ -52,32 +48,41 @@ jobs:
       uses: actions/checkout@v7
 
     - name: 探测上游并生成报告
+      id: probe
       env:
         GH_TOKEN: ${{ github.token }}
-        APPLY: ${{ inputs.apply }}
-        MAX_TAGS: ${{ inputs.max_tags }}
+        WANT_DISPATCH: ${{ inputs.dispatch }}
+        EVENT: ${{ github.event_name }}
       run: |
         python3 - <<'PY'
-        import glob
-        import json
-        import os
-        import re
-        import sys
-        import urllib.request
+        import glob, json, os, re, subprocess, sys, urllib.request
 
-        TOKEN = os.environ.get('GH_TOKEN', '')
-        APPLY = (os.environ.get('APPLY') or '').strip().lower() == 'true'
-        try:
-            MAX_TAGS = max(1, int(os.environ.get('MAX_TAGS') or 3))
-        except ValueError:
-            MAX_TAGS = 3
+        TOKEN   = os.environ.get('GH_TOKEN', '')
+        WANT    = (os.environ.get('WANT_DISPATCH') or '').strip().lower() == 'true'
+        EVENT   = os.environ.get('EVENT', '')
+        REPO    = os.environ.get('GITHUB_REPOSITORY', '')
+        API     = 'https://api.github.com'
+        UP      = 'immortalwrt/immortalwrt'
+        UP_URL  = 'https://github.com/' + UP
 
-        API = 'https://api.github.com'
-        UP = 'immortalwrt/immortalwrt'
-        WF_GLOB = '.github/workflows/*.yml'
+        warnings = []
+
+        # ---------- 读配置 ----------
+        conf = {}
+        if os.path.exists('config/upstream.conf'):
+            for line in open('config/upstream.conf', encoding='utf-8'):
+                m = re.match(r'^\s*([A-Z_]+)\s*=\s*(\S+)\s*$', line)
+                if m:
+                    conf[m.group(1)] = m.group(2)
+        SERIES = conf.get('SERIES', '')
+        AUTO_BUILD = conf.get('AUTO_BUILD', '0') in ('1', 'true', 'yes')
+
+        if not re.match(r'^\d+\.\d+$', SERIES):
+            print('::error::config/upstream.conf 里 SERIES 缺失或格式不对: %r' % SERIES)
+            sys.exit(1)
 
         def api(path):
-            headers = {'User-Agent': 'msm8916-upstream-check',
+            headers = {'User-Agent': 'msm8916-upstream-watch',
                        'Accept': 'application/vnd.github+json'}
             if TOKEN:
                 headers['Authorization'] = 'Bearer ' + TOKEN
@@ -85,245 +90,160 @@ jobs:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return json.load(r)
 
-        # ---------- 上游现状 ----------
-        tags = []
-        for page in (1, 2, 3):
-            chunk = api('/repos/%s/tags?per_page=100&page=%d' % (UP, page))
-            if not chunk:
-                break
-            tags += [t['name'] for t in chunk]
-            if len(chunk) < 100:
-                break
-        branches = [b['name'] for b in api('/repos/%s/branches?per_page=100' % UP)]
+        # ---------- 上游 tag ----------
+        out = subprocess.run(['git', 'ls-remote', '--tags', '--refs', UP_URL],
+                             capture_output=True, text=True, timeout=180)
+        if out.returncode != 0:
+            print('::error::git ls-remote 失败: %s' % out.stderr[:500])
+            sys.exit(1)
+        tags = [l.split('refs/tags/')[-1].strip() for l in out.stdout.splitlines()
+                if 'refs/tags/' in l]
 
-        def tag_ver(s):
+        def ver(s):
             m = re.match(r'^v(\d+)\.(\d+)\.(\d+)$', s)
             return tuple(int(x) for x in m.groups()) if m else None
 
-        stable = sorted({t for t in tags if tag_ver(t)},
-                        key=tag_ver, reverse=True)
-        up_branches = sorted({b for b in branches if re.match(r'^openwrt-\d+\.\d+$', b)},
-                             key=lambda s: tuple(int(x) for x in s.split('-')[1].split('.')),
-                             reverse=True)
+        stable = sorted({t for t in tags if ver(t)}, key=ver)
+        series = sorted({(ver(t)[0], ver(t)[1]) for t in stable})
+        in_series = [t for t in stable if '.'.join(map(str, ver(t)[:2])) == SERIES]
+        latest = in_series[-1] if in_series else None
 
-        # ---------- 读现有下拉 ----------
-        def read_source_options(path):
-            raw = open(path, encoding='utf-8').read()
-            nl = '\r\n' if '\r\n' in raw else '\n'
-            lines = raw.split(nl)
-            for i, l in enumerate(lines):
-                if not re.match(r'^\s+source:\s*$', l):
-                    continue
-                ind = len(l) - len(l.lstrip())
-                j = i + 1
-                while j < len(lines):
-                    s = lines[j]
-                    if not s.strip():
-                        j += 1
-                        continue
-                    cur = len(s) - len(s.lstrip())
-                    if cur == ind and re.match(r'^\s+\S+:\s*$', s):
-                        return None
-                    if re.match(r'^\s+options:\s*$', s):
-                        opts, k = [], j + 1
-                        oind = len(s) - len(s.lstrip())
-                        while k < len(lines):
-                            m = re.match(r'^(\s+)-\s*(\S+)\s*$', lines[k])
-                            if not m or len(m.group(1)) <= oind:
-                                break
-                            opts.append(m.group(2))
-                            k += 1
-                        return opts
-                    j += 1
-            return None
-
-        def rewrite_source_options(path, desired):
-            raw = open(path, 'rb').read().decode('utf-8')
-            nl = '\r\n' if '\r\n' in raw else '\n'
-            lines = raw.split(nl)
-            for i, l in enumerate(lines):
-                if not re.match(r'^\s+source:\s*$', l):
-                    continue
-                ind = len(l) - len(l.lstrip())
-                j = i + 1
-                while j < len(lines):
-                    s = lines[j]
-                    if not s.strip():
-                        j += 1
-                        continue
-                    cur = len(s) - len(s.lstrip())
-                    if cur == ind and re.match(r'^\s+\S+:\s*$', s):
-                        return None
-                    if re.match(r'^\s+options:\s*$', s):
-                        oind = cur
-                        k, old = j + 1, []
-                        while k < len(lines):
-                            m = re.match(r'^(\s+)-\s*(\S+)\s*$', lines[k])
-                            if not m or len(m.group(1)) <= oind:
-                                break
-                            old.append(m.group(2))
-                            k += 1
-                        if old == desired:
-                            return ('same', old)
-                        item_ind = (re.match(r'^(\s+)', lines[j + 1]).group(1)
-                                    if old else ' ' * (oind + 2))
-                        lines[j + 1:k] = [item_ind + '- ' + x for x in desired]
-                        open(path, 'wb').write(nl.join(lines).encode('utf-8'))
-                        return ('changed', old)
-                    j += 1
-            return None
-
-        wfs = sorted(glob.glob(WF_GLOB))
-        targets = []
-        for p in wfs:
-            opts = read_source_options(p)
-            if opts is not None:
-                targets.append((p, opts))
-
-        report = []
-        warnings = []
-        changed = []
-
-        if not targets:
-            print('::error::没有找到任何带 inputs.source 下拉的工作流，检查 %s' % WF_GLOB)
-            sys.exit(1)
-
-        report.append('## 上游 immortalwrt/immortalwrt')
-        report.append('')
-        report.append('- 最新稳定版 tag（前 %d）：%s' % (MAX_TAGS, ', '.join(stable[:MAX_TAGS]) or '（无）'))
-        report.append('- openwrt-* 分支：%s' % (', '.join(up_branches) or '（无）'))
-        report.append('')
-
-        # ---------- 每个工作流算期望列表 ----------
-        for path, opts in targets:
-            name = os.path.basename(path)
-            keep, tag_series, saw_master = [], set(), False
-            for o in opts:
-                v = tag_ver(o)
-                if v:
-                    tag_series.add('v%d.%d' % (v[0], v[1]))
-                    continue
-                if o == 'master':
-                    saw_master = True
-                    keep.append(o)
-                    continue
-                if re.match(r'^openwrt-\d+\.\d+$', o):
-                    if o in up_branches:
-                        keep.append(o)
-                    else:
-                        warnings.append('%s：分支 `%s` 上游已不存在，建议从下拉里删掉' % (name, o))
-                    continue
-                keep.append(o)          # auto 之类非版本项原样保留
-
-            if not tag_series:
-                warnings.append('%s：下拉里没有任何 vX.Y.Z 形式的 tag，跳过 tag 同步' % name)
-                desired = keep
-            else:
-                series = sorted(tag_series)[-1]
-                cand = [t for t in stable if t.startswith(series + '.')][:MAX_TAGS]
-                if not cand:
-                    warnings.append('%s：上游找不到 %s.* 的 tag，保留原列表' % (name, series))
-                    desired = keep
-                else:
-                    desired = keep + cand
-
-            # 上游有比现有分支更新的分支 → 只提醒，不自动加
-            # （23.05 / 21.02 这类上古分支不提醒，否则每周都是噪音）
-            cur_branch_vers = [tuple(int(x) for x in o.split('-')[1].split('.'))
-                               for o in opts if re.match(r'^openwrt-\d+\.\d+$', o)]
-            newest = max(cur_branch_vers) if cur_branch_vers else None
-            for b in up_branches:
-                if b in opts:
-                    continue
-                bv = tuple(int(x) for x in b.split('-')[1].split('.'))
-                if newest is None or bv > newest:
-                    warnings.append('%s：上游有更新的分支 `%s`，未自动加入（内核版本可能与 target '
-                                    '不兼容，确认后手工加）' % (name, b))
-
-            if desired == opts:
-                report.append('- `%s`：已是最新（%s）' % (name, ', '.join(opts)))
-                continue
-
-            added = [x for x in desired if x not in opts]
-            removed = [x for x in opts if x not in desired]
-            report.append('- `%s`：需要更新' % name)
-            report.append('  - 新增：%s' % (', '.join('`%s`' % x for x in added) or '无'))
-            report.append('  - 移除：%s' % (', '.join('`%s`' % x for x in removed) or '无'))
-            if APPLY:
-                r = rewrite_source_options(path, desired)
-                if r is None:
-                    warnings.append('%s：改写下拉失败（没定位到 options 块）' % name)
-                elif r[0] == 'changed':
-                    changed.append(path)
-                    report.append('  - 已改写 ✅')
-            else:
-                report.append('  - 未改写（勾 apply 才会落盘）')
-            warnings.append('%s：source 下拉与上游不一致（%d 新增 / %d 移除）'
-                            % (name, len(added), len(removed)))
-
-        # ---------- 本地内核配置自检 ----------
+        # ---------- 本地 target 支持哪些内核 ----------
+        cfgs = sorted(
+            os.path.basename(p)[len('config-'):]
+            for p in glob.glob('scripts/msm89xx/target/linux/msm89xx/config-*'))
         tmk = 'scripts/msm89xx/target/linux/msm89xx/Makefile'
-        report.append('')
-        report.append('## 本地 target 内核')
         try:
-            mk = open(tmk, encoding='utf-8').read()
-            m = re.search(r'^KERNEL_PATCHVER\s*:=\s*(\S+)', mk, re.M)
-            patchver = m.group(1) if m else '（未声明）'
-            cfgs = sorted(
-                (os.path.basename(p)[len('config-'):]
-                 for p in glob.glob('scripts/msm89xx/target/linux/msm89xx/config-*')),
-                key=lambda s: tuple(int(x) for x in re.findall(r'\d+', s)) or (0,),
-            )
-            report.append('- target 声明 `KERNEL_PATCHVER := %s`' % patchver)
-            report.append('- 已有 config：%s' % (', '.join(cfgs) or '（无）'))
-            if m and patchver not in cfgs:
-                warnings.append('target 声明内核 %s，但没有 scripts/msm89xx/target/linux/msm89xx/config-%s'
-                                % (patchver, patchver))
-            gk = 'scripts/msm89xx/target/linux/generic/kernel-%s' % patchver
-            if m and not os.path.exists(gk):
-                report.append('- 覆盖层里没有 `%s`（若上游自带该内核版本则不需要）' % gk)
+            m = re.search(r'^KERNEL_PATCHVER\s*:=\s*(\S+)',
+                          open(tmk, encoding='utf-8').read(), re.M)
+            target_kp = m.group(1) if m else ''
         except FileNotFoundError:
-            warnings.append('找不到 %s' % tmk)
+            target_kp = ''
 
-        report.append('')
-        report.append('> 说明：分支实际用哪个内核由构建时的「解析内核版本」决定'
-                      '（target 要求的版本源码里没有时，退回源码自带的最新版）。')
+        # ---------- 最新 tag 自带哪些内核 ----------
+        src_kernels = []
+        if latest:
+            try:
+                entries = api('/repos/%s/contents/target/linux/generic?ref=%s' % (UP, latest))
+                src_kernels = sorted(
+                    e['name'][len('kernel-'):] for e in entries
+                    if e['name'].startswith('kernel-'))
+            except Exception as e:
+                warnings.append('查不到 %s 的内核列表: %s' % (latest, e))
 
-        # ---------- 输出 ----------
-        text = '\n'.join(report)
+        usable = [v for v in src_kernels if v in cfgs]
+
+        # ---------- 这个 tag 构建过没有 ----------
+        built = False
+        rel_tag = ''
+        if latest:
+            try:
+                for page in (1, 2, 3):
+                    rels = api('/repos/%s/releases?per_page=100&page=%d' % (REPO, page))
+                    if not rels:
+                        break
+                    hit = [r for r in rels if r.get('tag_name', '').startswith('MSM8916-%s-' % latest)]
+                    if hit:
+                        built = True
+                        rel_tag = sorted(h['tag_name'] for h in hit)[-1]
+                        break
+                    if len(rels) < 100:
+                        break
+            except Exception as e:
+                warnings.append('查 Release 失败: %s' % e)
+
+        # ---------- 报告 ----------
+        R = ['## 上游 immortalwrt', '']
+        R.append('- 跟踪系列（config/upstream.conf）: `%s`' % SERIES)
+        R.append('- 该系列全部 tag: %s' % (', '.join('`%s`' % t for t in in_series) or '（无）'))
+        R.append('- 最新稳定版: %s' % ('`%s`' % latest if latest else '（无）'))
+        R.append('- 已构建: %s' % ('是（`%s`）' % rel_tag if built else '**否**'))
+        R.append('')
+        R.append('## 内核兼容性')
+        R.append('')
+        R.append('- target 声明: `KERNEL_PATCHVER := %s`' % (target_kp or '（未声明）'))
+        R.append('- target 已适配: %s' % (', '.join('`%s`' % v for v in cfgs) or '（无）'))
+        R.append('- %s 自带: %s' % (latest or '最新 tag',
+                                    ', '.join('`%s`' % v for v in src_kernels) or '（查不到）'))
+        R.append('- 交集（实际会用）: %s' % (', '.join('`%s`' % v for v in usable) or '**空**'))
+        R.append('')
+
+        buildable = bool(usable)
+        if not buildable:
+            warnings.append('最新 tag 的内核与 target 适配列表没有交集，构建会在「解析内核版本」失败。'
+                            '需要先给 target 补上对应内核的 config-<ver> / patches-<ver>。')
+
+        # 上游已有比 SERIES 更新的系列 → 只提醒，不自动跟
+        newer = [s for s in series if s > tuple(int(x) for x in SERIES.split('.'))]
+        if newer:
+            warnings.append('上游已有更新的稳定版系列 %s，config/upstream.conf 还停在 %s。'
+                            '确认新内核适配后改那一行。'
+                            % (', '.join('v%d.%d' % s for s in newer), SERIES))
+
+        # ---------- 是否触发构建 ----------
+        do = WANT or (EVENT == 'schedule' and AUTO_BUILD)
+        R.append('## 触发')
+        R.append('')
+        if not do:
+            R.append('- 未触发（AUTO_BUILD=%s，EVENT=%s，手动 dispatch=%s）'
+                     % ('1' if AUTO_BUILD else '0', EVENT, WANT))
+        elif not latest:
+            R.append('- **跳过**：没有可用的稳定版 tag')
+        elif built and not WANT:
+            R.append('- **跳过**：`%s` 已经构建过了（%s）' % (latest, rel_tag))
+        elif not buildable:
+            R.append('- **跳过**：内核不兼容，先补 target 适配')
+        else:
+            R.append('- 触发 `Build_imm_高通_8916`：source=auto（= `%s`），device=all' % latest)
+        R.append('')
+
+        text = '\n'.join(R)
         print(text)
         summary = os.environ.get('GITHUB_STEP_SUMMARY')
         if summary:
             with open(summary, 'a', encoding='utf-8') as f:
-                f.write(text + '\n\n')
+                f.write(text + '\n')
                 if warnings:
                     f.write('### 需要关注\n\n')
                     for w in warnings:
                         f.write('- %s\n' % w)
-
+                    f.write('\n')
         for w in warnings:
             print('::warning::' + w)
 
-        if APPLY and changed:
-            print('\n已改写 %d 个工作流，准备提交' % len(changed))
-        elif APPLY:
-            print('\n没有需要改写的文件')
-        else:
-            print('\n未落盘（apply=false）')
+        go = bool(do and latest and buildable and not (built and not WANT))
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+            f.write('go=%s\n' % ('true' if go else 'false'))
+            f.write('tag=%s\n' % (latest or ''))
         PY
 
-    - name: 提交改动
-      if: ${{ inputs.apply }}
+    # 触发用 Python 发请求：工作流文件名带中文（Build_imm_高通_8916.yml），
+    # 走 shell 拼接 URL 会被各种转义问题绊住，交给 urllib 做百分号编码最稳。
+    - name: 触发固件构建
+      if: steps.probe.outputs.go == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
-        if [ -z "$(git status --porcelain)" ]; then
-          echo "没有文件变化，跳过提交"
-          exit 0
-        fi
-        git config user.name  "github-actions[bot]"
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git add .github/workflows/*.yml
-        # 用两个 -m，别写成多行字符串 —— 续行顶格会把 YAML 块标量截断
-        git commit \
-          -m "chore(source): 跟随上游更新 source 下拉的稳定版 tag" \
-          -m "由 Update_upstream_source 自动生成。只动 inputs.source.options，不改任何构建逻辑。新分支不会自动加入（内核版本可能与 target 不兼容）。"
-        git push
+        python3 - <<'PY'
+        import json, os, urllib.parse, urllib.request
+
+        repo = os.environ['GITHUB_REPOSITORY']
+        tok  = os.environ['GH_TOKEN']
+        wf   = '.github/workflows/Build_imm_高通_8916.yml'
+        url  = 'https://api.github.com/repos/%s/actions/workflows/%s/dispatches' % (
+            repo, urllib.parse.quote(wf, safe=''))
+
+        body = json.dumps({
+            'ref': os.environ.get('GITHUB_REF_NAME') or 'immortalwrt',
+            'inputs': {'device': 'all', 'source': 'auto'},
+        }).encode()
+
+        req = urllib.request.Request(url, data=body, method='POST', headers={
+            'Authorization': 'Bearer ' + tok,
+            'Accept': 'application/vnd.github+json',
+            'Content-Type': 'application/json',
+            'User-Agent': 'msm8916-upstream-watch',
+        })
+        with urllib.request.urlopen(req, timeout=30) as r:
+            print('已触发，HTTP %s' % r.status)
+        PY

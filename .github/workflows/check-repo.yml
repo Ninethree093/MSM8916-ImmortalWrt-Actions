@@ -37,6 +37,32 @@ jobs:
         chmod +x scripts/device-table.sh
         scripts/device-table.sh --check
 
+    # 版本策略的唯一开关是 config/upstream.conf。这个文件写坏了，
+    # 构建会在 setup 里失败（还算早），但格式错误最好在这一步就拦掉。
+    - name: 版本配置自检
+      run: |
+        f=config/upstream.conf
+        [ -f "$f" ] || { echo "::error::缺少 $f"; exit 1; }
+        S=$(sed -n 's/^SERIES=//p' "$f" | tr -d ' \r"' | head -1)
+        echo "SERIES=$S"
+        case "$S" in
+          [0-9]*.[0-9]*) echo "  ✓ SERIES 格式正常" ;;
+          *) echo "::error::$f 的 SERIES 必须是 <major>.<minor>（如 25.12），实际：'$S'"; exit 1 ;;
+        esac
+        A=$(sed -n 's/^AUTO_BUILD=//p' "$f" | tr -d ' \r' | head -1)
+        case "${A:-0}" in
+          0|1) echo "  ✓ AUTO_BUILD=${A:-0}" ;;
+          *) echo "::error::$f 的 AUTO_BUILD 只能是 0 或 1，实际：'$A'"; exit 1 ;;
+        esac
+        # 构建工作流不能再出现 source 的 choice 下拉（版本已改为 auto 解析）。
+        # 用通配符而不是中文文件名，免得在不同 locale 的 shell 里出岔子。
+        WF=$(ls .github/workflows/Build_imm_*.yml | head -1)
+        if grep -A6 '^      source:$' "$WF" | grep -q 'type: choice'; then
+          echo "::error::$WF 的 source 又变回 choice 下拉了；版本应由 config/upstream.conf 决定"
+          exit 1
+        fi
+        echo "  ✓ 构建工作流使用 auto 版本解析（$WF）"
+
     - name: 脚本语法
       run: |
         fail=0

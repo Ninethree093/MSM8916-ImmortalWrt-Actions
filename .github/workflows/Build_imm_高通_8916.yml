@@ -379,15 +379,23 @@ jobs:
       - name: 保活结果
         if: always()
         run: |
+          HIT="${{ steps.ib.outputs.cache-hit }}"
           {
             echo "### 缓存保活"
             echo ""
             echo "| 缓存 | 结果 |"
             echo "| --- | --- |"
-            echo "| ImageBuilder | ${{ steps.ib.outputs.cache-hit == 'true' && '✅ 命中（已刷新）' || '❌ 未命中' }} |"
+            echo "| ImageBuilder | $([ "$HIT" = "true" ] && echo '✅ 命中（已刷新）' || echo '❌ 未命中') |"
             echo ""
             echo "> 目的只是刷新 last-accessed，让 7 天过期规则不生效。不编译、不发布。"
           } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
+          # IB 都没命中，只可能是两种原因：缓存真的过期了，或者这里的 key
+          # 和 build job 对不上了（改了 build 的 key 却忘了同步这里）。
+          # 两种都会让下次正式构建变成 65 分钟冷编，所以显式告警 ——
+          # 保活本身是「静默成功」的，不告警的话空转一个月都不会有人发现。
+          if [ "$HIT" != "true" ]; then
+            echo "::warning::IB 缓存未命中 —— 保活失效，下次构建可能是冷编（65 min）。请检查 keepalive 的 key 是否和 build job 一致"
+          fi
 
   # ── 第一段：编一次包，产出 ImageBuilder ────────────────────────────────
   # 这个 job 是整条链路上唯一真正跑 make 的地方。

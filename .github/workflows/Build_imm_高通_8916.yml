@@ -360,12 +360,49 @@ jobs:
 
     # 机型配置 = config/base.config（13 个机型共用）+ config/devices/<机型>.config（8 行增量）。
     # 拼接顺序不能反：kconfig 后出现的赋值覆盖先出现的。
+    # 上游 golang-bootstrap 里的 go1.4 引导编译器不支持 arm64 宿主机：
+    #   BOOTSTRAP_GO_VALID_OS_ARCH 只有 linux/386、linux/amd64、linux/arm(32位)，
+    #   make 会直接 $(error) "go-bootstrap cannot be installed on linux/arm64"。
+    # 设 CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT 后，golang-bootstrap/Makefile 里
+    #   ifeq ($(BOOTSTRAP_ROOT_DIR),)  这一整段（下载 go1.4 + 架构检查）会被跳过，
+    #   直接用这份现成的 Go 编 host Go。
+    # 版本要求：Go 1.24 需要 >= 1.22.6 的引导，所以 Ubuntu 自带的 1.22.2 不够。
+    - name: 准备外部 Go 引导（仅 arm64 宿主机）
+      if: runner.arch == 'ARM64'
+      run: |
+        VER=1.22.12
+        OK=0
+        for u in \
+          "https://go.dev/dl/go${VER}.linux-arm64.tar.gz" \
+          "https://golang.google.cn/dl/go${VER}.linux-arm64.tar.gz" \
+          "https://mirrors.ustc.edu.cn/golang/go${VER}.linux-arm64.tar.gz" \
+          "https://mirrors.nju.edu.cn/golang/go${VER}.linux-arm64.tar.gz"; do
+          echo "→ $u"
+          if curl -fsSL --retry 2 --connect-timeout 20 --max-time 600 "$u" | sudo tar -C /usr/local -xz; then
+            OK=1; break
+          fi
+          sudo rm -rf /usr/local/go
+        done
+        if [ "$OK" -ne 1 ]; then
+          echo "::error::四个源都没拿到 Go ${VER}（arm64），无法绕过 go1.4 引导"
+          exit 1
+        fi
+        /usr/local/go/bin/go version
+        echo "GO_BOOTSTRAP_ROOT=/usr/local/go" >> "$GITHUB_ENV"
+
     - name: 生成机型 .config
       run: |
         chmod +x scripts/build-config.sh
         scripts/build-config.sh "${{ matrix.device }}" openwrt/.config
         echo "--- 机型相关项 ---"
         grep -E '^CONFIG_TARGET_(PROFILE|msm89xx_msm8916_DEVICE)' openwrt/.config
+        # arm64 宿主机用外部 Go 引导（见上一步）；x86 不设，保持上游默认的 go1.4 引导。
+        if [ -n "${GO_BOOTSTRAP_ROOT:-}" ]; then
+          sed -i '/^CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=/d' openwrt/.config
+          echo "CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=\"$GO_BOOTSTRAP_ROOT\"" >> openwrt/.config
+          echo "→ 外部 Go 引导: $GO_BOOTSTRAP_ROOT"
+        fi
+
 
     - name: Load custom DIY_P2_SH
       run: |
@@ -553,25 +590,37 @@ jobs:
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
       shell: bash
 
+    # 纯统计，绝不参与成败判定：continue-on-error + set +e + 结尾 exit 0 三重保险。
+    # #2 就是被这一步带崩的 —— 路径写成了 /mnt/openwrt，而本仓库的 openwrt 就在工作目录下，
+    # 一个目录都不存在，du 最后返回 2，bash -e 直接判失败，前面 56 分钟的编译成果全丢。
     - name: 构建体积统计
       if: (!cancelled())
+      continue-on-error: true
       run: |
+        set +e
+        shopt -s nullglob
         {
           echo "### 构建体积（决定下一步能缓存多少）"
           echo ""
           echo "| 目录 | 大小 |"
           echo "| --- | --- |"
-          for rel in staging_dir/host staging_dir/hostpkg staging_dir/toolchain-* \
-                     build_dir/host build_dir/hostpkg build_dir/toolchain-* \
-                     build_dir/target-* staging_dir/target-* bin; do
-            for x in /mnt/openwrt/$rel; do
+          for pat in openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
+                     'openwrt/staging_dir/toolchain-*' \
+                     openwrt/build_dir/host openwrt/build_dir/hostpkg \
+                     'openwrt/build_dir/toolchain-*' 'openwrt/build_dir/target-*' \
+                     'openwrt/staging_dir/target-*' openwrt/bin; do
+            for x in $pat; do
               [ -e "$x" ] || continue
-              printf "| `%s` | %s |\n" "${x#/mnt/openwrt/}" "$(du -sh "$x" 2>/dev/null | cut -f1)"
+              # 大目录 du 可能跑几分钟，超时就记 ?，不让整步挂住
+              sz=$(timeout 90 du -sh "$x" 2>/dev/null | cut -f1)
+              printf '| `%s` | %s |\n' "$x" "${sz:-?}"
             done
           done
-        } >> "$GITHUB_STEP_SUMMARY"
-        du -sh /mnt/openwrt/staging_dir /mnt/openwrt/build_dir 2>/dev/null || true
-
+        } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null
+        echo "--- 汇总 ---"
+        timeout 180 du -sh openwrt/staging_dir openwrt/build_dir 2>/dev/null || true
+        df -hT / | tail -2 || true
+        exit 0
     - name: df -hT
       if: (!cancelled())
       run: df -hT

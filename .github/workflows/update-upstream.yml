@@ -71,6 +71,7 @@ jobs:
         conf = {}
         if os.path.exists('config/upstream.conf'):
             for line in open('config/upstream.conf', encoding='utf-8'):
+                line = line.split('#', 1)[0]          # 允许行内注释
                 m = re.match(r'^\s*([A-Z_]+)\s*=\s*(\S+)\s*$', line)
                 if m:
                     conf[m.group(1)] = m.group(2)

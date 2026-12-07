@@ -43,13 +43,13 @@ jobs:
       run: |
         f=config/upstream.conf
         [ -f "$f" ] || { echo "::error::缺少 $f"; exit 1; }
-        S=$(sed -n 's/^SERIES=//p' "$f" | tr -d ' \r"' | head -1)
+        S=$(sed -n 's/^SERIES=\([^#]*\).*/\1/p' "$f" | tr -d '[:space:]' | head -1)
         echo "SERIES=$S"
         case "$S" in
           [0-9]*.[0-9]*) echo "  ✓ SERIES 格式正常" ;;
           *) echo "::error::$f 的 SERIES 必须是 <major>.<minor>（如 25.12），实际：'$S'"; exit 1 ;;
         esac
-        A=$(sed -n 's/^AUTO_BUILD=//p' "$f" | tr -d ' \r' | head -1)
+        A=$(sed -n 's/^AUTO_BUILD=\([^#]*\).*/\1/p' "$f" | tr -d '[:space:]' | head -1)
         case "${A:-0}" in
           0|1) echo "  ✓ AUTO_BUILD=${A:-0}" ;;
           *) echo "::error::$f 的 AUTO_BUILD 只能是 0 或 1，实际：'$A'"; exit 1 ;;

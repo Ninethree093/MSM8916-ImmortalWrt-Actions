@@ -131,7 +131,9 @@ jobs:
           # 稳定版系列：只构建这一系列的最新 patch 版
           SERIES=""
           if [ -f config/upstream.conf ]; then
-            SERIES=$(sed -n 's/^SERIES=//p' config/upstream.conf | tr -d ' \r"' | head -1)
+            # 去掉行内注释再取值：config 里写成 `SERIES=25.12  # 说明` 也能正确解析
+            SERIES=$(sed -n 's/^SERIES=\([^#]*\).*/\1/p' config/upstream.conf \
+                       | tr -d '[:space:]' | head -1)
           fi
           if [ -z "$SERIES" ]; then
             echo "::error::config/upstream.conf 里没有 SERIES=<major.minor>"

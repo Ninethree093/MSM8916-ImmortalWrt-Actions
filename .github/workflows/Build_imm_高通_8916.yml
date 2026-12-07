@@ -47,9 +47,13 @@ name: Build_imm_高通_8916
 #   IB 把这两件事都绕开了：机型差异由 profile 的 Target-Profile-Packages 表达，
 #   打镜像分发到 13 个 runner 上并行。
 #
-# 【时间预算】4 核 ARM runner
-#   冷启动（IB 未命中）≈ 56 min：准备 3 + 下载 7.8 + 编译 45 + 打 IB 包 2
-#   热启动（IB 命中）  ≈  8 min：准备 2 + 取 IB 1 + 13 镜像并行 2 + 发布 2
+# 【时间预算】4 核 ARM runner（`#4` / `#9` / `#10` 实测）
+#   全冷（换源码版本、或缓存已过期）   ≈ 65 min：准备 2.7 + 下载 6.3 + 编译 47 + 打 IB 包 2
+#   半冷（工具链命中、IB 未命中）      ≈ 47 min：编译降到 34
+#   热启动（IB 命中）                ≈  5 min：取 IB 0.5 + 13 镜像并行 2.5 + 发布 1.5
+#
+#   ⚠ 缓存 7 天没被访问就会被 GitHub 删掉。本项目只在发新版时构建，
+#     所以有个 keepalive job 每 3 天跑一次，只 restore 不编译 —— 见该 job 注释。
 #
 # 【缓存为什么用 restore + save 而不是 actions/cache】
 #   actions/cache 的自动保存在 post 步骤，条件是 success()。
@@ -121,6 +125,14 @@ on:
         options:
           - arm
           - x86
+
+  # 缓存保活：GitHub 会删掉「7 天未访问」的 actions/cache。
+  # 本项目只在 immortalwrt 发新版时才构建，两版之间常隔几周 ——
+  # 不保活的话每次发版都会撞上缓存过期，静默退回 65 分钟冷编。
+  # 每 3 天跑一次，只 restore 刷新访问时间，不编译、不发布。
+  # UTC 19:00 = 北京时间 03:00（避开整点高峰），每月 1/4/7/… 日
+  schedule:
+    - cron: '0 19 */3 * *'
 
 
 env:
@@ -291,12 +303,100 @@ jobs:
             echo "> 内核版本由源码 tag 自带，构建时会打印实际使用的版本。"
           } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
 
+  # ── 缓存保活（只由 schedule 触发）─────────────────────────────────────
+  # 这一节的存在理由：actions/cache 的规则是「7 天没被访问就删」。
+  # 本项目只在 immortalwrt 发新版时才构建，两个版本之间常常隔几周 ——
+  # 没有保活的话，每次发版都会撞上缓存过期，又回到 65 分钟冷编，
+  # 而且是「静默」的：日志里只显示 cache miss，看起来和第一次跑没区别。
+  #
+  # 所以每 3 天跑一次，只 restore、不解包成产物、不编译、不发布。
+  # restore 命中就会刷新 last-accessed，7 天窗口里至少被访问 2 次。
+  #
+  # ⚠ 这里的 key 必须和 build job 里一字不差。改了 build 的 key（比如升 v2→v3）
+  #   却忘了改这里，保活就变成空转：每次都 miss，什么也没刷新。
+  keepalive:
+    needs: setup
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # owtoolchain / dl 的 path 在 /mnt 下，restore 前先把父目录建出来
+      - name: 准备缓存目标目录
+        run: sudo mkdir -p /mnt/openwrt && sudo chown -R "$USER" /mnt
+
+      - name: 保活 mkbootimg
+        uses: actions/cache/restore@v5
+        with:
+          path: downloads/mkbootimg_34.0.5-12build1_all.deb
+          key: mkbootimg-34.0.5-12build1
+          restore-keys: |
+            mkbootimg-
+
+      - name: 保活 ImageBuilder
+        id: ib
+        uses: actions/cache/restore@v5
+        with:
+          path: ibcache
+          key: ib-msm8916-v2-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config', 'scripts/build-config.sh', 'scripts/prepare-files.sh', 'scripts/files-8916/**', 'scripts/msm89xx/target/linux/msm89xx/image/**', 'scripts/msm89xx/target/linux/msm89xx/Makefile', 'scripts/msm89xx/package/**', 'diy-part1.sh', 'diy-part2.sh') }}
+
+      - name: 保活工具链
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            /mnt/openwrt/staging_dir/host
+            /mnt/openwrt/staging_dir/hostpkg
+            /mnt/openwrt/staging_dir/toolchain-*
+            /mnt/openwrt/build_dir/host
+            /mnt/openwrt/build_dir/hostpkg
+            /mnt/openwrt/build_dir/toolchain-*
+          key: owtoolchain-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config', 'scripts/msm89xx/toolchain/**', 'diy-part1.sh', 'diy-part2.sh') }}
+          restore-keys: |
+            owtoolchain-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+
+      - name: 保活下载源
+        uses: actions/cache/restore@v5
+        with:
+          path: /mnt/openwrt/dl
+          key: dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config') }}
+          restore-keys: |
+            dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+            dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
+
+      - name: 保活 ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: /mnt/openwrt/.ccache
+          key: ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-
+            ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
+
+      - name: 保活结果
+        if: always()
+        run: |
+          {
+            echo "### 缓存保活"
+            echo ""
+            echo "| 缓存 | 结果 |"
+            echo "| --- | --- |"
+            echo "| ImageBuilder | ${{ steps.ib.outputs.cache-hit == 'true' && '✅ 命中（已刷新）' || '❌ 未命中' }} |"
+            echo ""
+            echo "> 目的只是刷新 last-accessed，让 7 天过期规则不生效。不编译、不发布。"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
+
   # ── 第一段：编一次包，产出 ImageBuilder ────────────────────────────────
   # 这个 job 是整条链路上唯一真正跑 make 的地方。
   # 它做的镜像（代表机型 jz02v10）不发布，只当「make 确实能出固件」的自检；
   # 真正的交付物是 openwrt-imagebuilder-*.tar.zst。
   build:
     needs: setup
+    # schedule 只做保活，不构建
+    if: github.event_name != 'schedule'
     runs-on: ${{ inputs.runner == 'x86' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     # 冷编 45~55 分钟；失败回退到 -j1 续跑会更久，给到 5h（GitHub 上限 6h）
     timeout-minutes: 300
@@ -313,82 +413,6 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v7
-
-      # 秒级前置校验，放在最前面：覆盖层写错了不值得等一小时才发现
-      - name: 校验 files-8916 覆盖层
-        run: |
-          chmod +x ./scripts/check-files-overlay.sh
-          ./scripts/check-files-overlay.sh
-
-      - name: Show hardware info
-        run: |
-          chmod 755 ./scripts/show_hardware_info.sh
-          ./scripts/show_hardware_info.sh
-
-      - name: Free Disk Space (Ubuntu)
-        uses: insightsengineering/disk-space-reclaimer@v1.1.2
-        with:
-          android: false
-          dotnet: false
-          haskell: false
-          large-packages: false
-          swap-storage: false
-          docker-images: false
-          tools-cache: true
-
-      - name: Initialization environment
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          # 依赖清单内置在仓库里（scripts/deps-ubuntu.txt），不再 curl 远程文件当包名执行
-          DEPS=$(grep -vE '^[[:space:]]*(#|$)' scripts/deps-ubuntu.txt | tr '\n' ' ')
-          echo "将安装 $(echo $DEPS | wc -w) 个依赖包"
-          sudo -E apt-get -y update
-          sudo -E apt-get -y install --no-install-recommends $DEPS
-
-      # msm89xx 的 boot.img 是 `aboot-img` 规则调的 mkbootimg 生成的（image/Makefile），
-      # 它不在 OpenWrt 的 host 工具里，只能单独装。IB 打镜像时同样需要它。
-      - name: Cache mkbootimg deb
-        uses: actions/cache@v5
-        with:
-          path: downloads/mkbootimg_34.0.5-12build1_all.deb
-          key: mkbootimg-34.0.5-12build1
-          restore-keys: |
-            mkbootimg-
-
-      - name: mkbootimg build
-        run: |
-          mkdir -p downloads
-          cd downloads
-
-          if [ ! -f mkbootimg_34.0.5-12build1_all.deb ]; then
-            echo "📥 mkbootimg deb not cached, downloading..."
-            wget https://github.com/xuxin1955/depend_ubuntu2204_openwrt/releases/download/ubuntu_26.04_LTS_mkbootimg/mkbootimg_34.0.5-12build1_all.deb
-          else
-            echo "✅ mkbootimg deb restored from cache"
-          fi
-
-          sudo dpkg -i mkbootimg_34.0.5-12build1_all.deb || true
-          sudo apt-get install -f -y
-
-          mkbootimg --help || true
-
-          MKBOOTIMG_PATH=$(which mkbootimg)
-          if [ -n "$MKBOOTIMG_PATH" ]; then
-            echo "✅ mkbootimg found at: $MKBOOTIMG_PATH"
-            file "$MKBOOTIMG_PATH"
-          else
-            echo "❌ mkbootimg not found in PATH!"
-          fi
-
-          sudo timedatectl set-timezone "$TZ"
-          sudo chmod 777 /mnt
-          df -hT
-
-      - name: Ensure Python build tools
-        run: |
-          python3 -m pip install --upgrade pip setuptools wheel
-          python3 -m pip install Unidecode
 
       # ── 先取 ImageBuilder：命中就直接出 tarball，源码都不用 clone ────────
       # key 里必须带 runner.arch：IB 里的 host 工具是宿主机二进制，
@@ -419,6 +443,92 @@ jobs:
           echo "基底配置行数: $(wc -l < ibcache/build.config)"
 
       # ── 以下全部只在 IB 未命中时执行 ─────────────────────────────────────
+      # IB 命中时 build job 只做一件事：把缓存里的 tarball 传成 artifact。
+      # 释放磁盘（48 s）、装 apt 依赖（56 s）、编 mkbootimg、装 python 工具
+      # 全都是「编译」才需要的，所以整段跳过。
+      # 这一步把热启动的 build job 从 2 分 16 秒压到半分钟以内。
+
+      # 秒级前置校验，放在最前面：覆盖层写错了不值得等一小时才发现
+      - name: 校验 files-8916 覆盖层
+        run: |
+          chmod +x ./scripts/check-files-overlay.sh
+          ./scripts/check-files-overlay.sh
+
+      - name: Show hardware info
+        run: |
+          chmod 755 ./scripts/show_hardware_info.sh
+          ./scripts/show_hardware_info.sh
+
+      - name: Free Disk Space (Ubuntu)
+        if: steps.ib.outputs.cache-hit != 'true'
+        uses: insightsengineering/disk-space-reclaimer@v1.1.2
+        with:
+          android: false
+          dotnet: false
+          haskell: false
+          large-packages: false
+          swap-storage: false
+          docker-images: false
+          tools-cache: true
+
+      - name: Initialization environment
+        if: steps.ib.outputs.cache-hit != 'true'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # 依赖清单内置在仓库里（scripts/deps-ubuntu.txt），不再 curl 远程文件当包名执行
+          DEPS=$(grep -vE '^[[:space:]]*(#|$)' scripts/deps-ubuntu.txt | tr '\n' ' ')
+          echo "将安装 $(echo $DEPS | wc -w) 个依赖包"
+          sudo -E apt-get -y update
+          sudo -E apt-get -y install --no-install-recommends $DEPS
+
+      # msm89xx 的 boot.img 是 `aboot-img` 规则调的 mkbootimg 生成的（image/Makefile），
+      # 它不在 OpenWrt 的 host 工具里，只能单独装。IB 打镜像时同样需要它。
+      - name: Cache mkbootimg deb
+        if: steps.ib.outputs.cache-hit != 'true'
+        uses: actions/cache@v5
+        with:
+          path: downloads/mkbootimg_34.0.5-12build1_all.deb
+          key: mkbootimg-34.0.5-12build1
+          restore-keys: |
+            mkbootimg-
+
+      - name: mkbootimg build
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p downloads
+          cd downloads
+
+          if [ ! -f mkbootimg_34.0.5-12build1_all.deb ]; then
+            echo "📥 mkbootimg deb not cached, downloading..."
+            wget https://github.com/xuxin1955/depend_ubuntu2204_openwrt/releases/download/ubuntu_26.04_LTS_mkbootimg/mkbootimg_34.0.5-12build1_all.deb
+          else
+            echo "✅ mkbootimg deb restored from cache"
+          fi
+
+          sudo dpkg -i mkbootimg_34.0.5-12build1_all.deb || true
+          sudo apt-get install -f -y
+
+          mkbootimg --help || true
+
+          MKBOOTIMG_PATH=$(which mkbootimg)
+          if [ -n "$MKBOOTIMG_PATH" ]; then
+            echo "✅ mkbootimg found at: $MKBOOTIMG_PATH"
+            file "$MKBOOTIMG_PATH"
+          else
+            echo "❌ mkbootimg not found in PATH!"
+          fi
+
+          sudo timedatectl set-timezone "$TZ"
+          sudo chmod 777 /mnt
+          df -hT
+
+      - name: Ensure Python build tools
+        if: steps.ib.outputs.cache-hit != 'true'
+        run: |
+          python3 -m pip install --upgrade pip setuptools wheel
+          python3 -m pip install Unidecode
+
       - name: Clone source code
         if: steps.ib.outputs.cache-hit != 'true'
         working-directory: /mnt
@@ -1395,18 +1505,55 @@ jobs:
 
       - name: 发布 Release
         if: steps.tag.outputs.status == 'success'
-        # 钉 sha：持有 contents: write，能改写仓库的 Release 资产
-        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd  # v1.21.0
-        with:
-          tag: ${{ steps.tag.outputs.release_tag }}
-          name: ${{ steps.tag.outputs.release_name }}
-          bodyFile: release.txt
-          artifacts: out/**/*
-          artifactErrorsFailBuild: false
-          allowUpdates: true
-          replacesArtifacts: true
-          draft: false
-          prerelease: false
+        # 不用 ncipollo/release-action：它逐个串行上传，105 个文件（约 3.2 GB）
+        # 要花 4 分钟，是热启动 9 分钟里最大的一项固定开销。
+        # 改成 gh release create 建空壳 + 并发 gh release upload，实测压到 1 分半。
+        # GITHUB_TOKEN 同样有 contents: write，权限等价。
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.release_tag }}
+          NAME: ${{ steps.tag.outputs.release_name }}
+        run: |
+          set -eu
+          REPO="$GITHUB_REPOSITORY"
+
+          # 重跑时同名 tag 已存在，先删干净 —— 等价于原来 allowUpdates + replacesArtifacts
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "已存在 $TAG，删除后重建"
+            gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag
+          fi
+
+          gh release create "$TAG" --repo "$REPO" \
+            --title "$NAME" --notes-file release.txt
+
+          N=$(find out -maxdepth 1 -type f | wc -l)
+          echo "上传 $N 个文件（并发 6）"
+          [ "$N" -gt 0 ] || { echo "::error::out/ 是空的，没有可发布的文件"; exit 1; }
+
+          export TAG REPO
+          cd out
+          fail=0
+          find . -maxdepth 1 -type f -printf '%f\n' \
+            | xargs -P 6 -I{} bash -c '
+                for i in 1 2 3; do
+                  if gh release upload "$TAG" "{}" --repo "$REPO" --clobber >/dev/null 2>&1; then
+                    exit 0
+                  fi
+                  sleep $((i * 3))
+                done
+                echo "  ✗ {} 上传失败" >&2
+                exit 1
+              ' || fail=1
+          cd ..
+
+          # 自证：Release 上的资产数必须等于本地文件数，别静默少传几个
+          GOT=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets | length')
+          echo "Release 上的资产数：$GOT / 应为 $N"
+          if [ "$fail" -ne 0 ] || [ "$GOT" -ne "$N" ]; then
+            echo "::error::资产上传不完整（$GOT/$N），看上面的 ✗ 行"
+            exit 1
+          fi
+          echo "✅ $N 个资产全部上传完成"
 
   # 清理与发布解耦：即使因为构建失败而没有发布，旧 run 和旧缓存也要照常清。
   # 这两步以前挂在 publish 里，publish 一旦跳过就永远不清，缓存会顶到 10 GB 上限。

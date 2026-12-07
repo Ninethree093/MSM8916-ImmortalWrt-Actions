@@ -28,17 +28,10 @@ on:
         required: true
         type: string
       source:
-        description: ' ← 源码（auto = 从 Release 说明里自动读）'
-        required: true
+        description: ' ← 源码（auto = 从 Release 说明里自动读；也可填 v25.12.2 / openwrt-25.12 / master）'
+        required: false
         default: auto
-        type: choice
-        options:
-          - auto
-          - openwrt-25.12
-          - master
-          - v25.12.2
-          - v25.12.1
-          - v25.12.0
+        type: string
       device:
         description: ' ← 取哪个机型的 .config 作基线（kmod 产物对同一 Release 的所有机型通用）'
         required: true

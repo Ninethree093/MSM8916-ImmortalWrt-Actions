@@ -1566,7 +1566,7 @@ jobs:
           # 实际产出的机型与内核，全部从 meta.<device>.txt 读
           DEVS=$(cd out && ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
           KVER=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^kernel=//p' | sort -u | tr '\n' ' ')
-          LANIP=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^lan_ip=//p' | sort -u | tr '\n' ' ')
+          LANIP=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^lan_ip=//p' | sort -u | tr '\n' ' ' | sed 's/ *$//')
           DROPPED=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^dropped=//p' | sort -u | tr '\n' ' ' | sed 's/ *$//')
 
           {

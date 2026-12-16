@@ -495,18 +495,18 @@ config/
 
 | 参数 | 默认 | 作用 | 例子 |
 | --- | --- | --- | --- |
-| `drop_packages` | 空 | 从固件里剔除包（空格或逗号分隔），实现是往 `PACKAGES` 追加 `-<包名>` | `docker dockerd containerd runc` |
+| `drop_packages` | 空 | 从固件里剔除包（空格或逗号分隔），实现是往 `PACKAGES` 追加 `-<包名>` | `docker dockerd containerd runc tini luci-app-docker luci-app-dockerman luci-i18n-docker-zh-cn luci-i18n-dockerman-zh-cn` |
 | `lan_ip` | `192.168.10.1` | 首启脚本 `99-custom-lan-ip` 写入的 LAN 地址 | `192.168.80.1` |
 
 ```text
-drop_packages = docker,dockerd,containerd,runc,docker-compose
+drop_packages = docker,dockerd,containerd,runc,docker-compose,tini,luci-app-docker,luci-app-dockerman,luci-i18n-docker-zh-cn,luci-i18n-dockerman-zh-cn
 lan_ip        = 192.168.80.1
 ```
 
 几点说明：
 
 - `drop_packages` 只能剔**固件里本来就有的包**（清单来自 411 个包的 manifest），写错名字会直接报错，不会静默忽略
-- `-<包名>` 只去掉显式安装；别的包硬依赖它时 apk 仍会作为依赖装回来，最终以固件 `*.manifest` 为准
+- `-<包名>` 只去掉显式安装；别的包硬依赖它时 apk 仍会作为依赖装回来，最终以固件 `*.manifest` 为准（比如只剔 `docker` 不剔 `luci-app-dockerman`，docker 会被它依赖装回来；整组剔除才是真瘦身）
 - `kernel` / `base-files` / `libc` 等底层包由 IB 按版本自己补，不允许剔
 - 真正想把某个包**从源头去掉**（省冷编时间）要改 `config/base.config`，那会触发 IB 重编；只是不想要它进固件，用 `drop_packages` 就够了
 - 剔除记录会写进 `meta.<机型>.txt` 和 Release 说明

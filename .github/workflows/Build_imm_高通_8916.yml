@@ -125,6 +125,16 @@ on:
         options:
           - arm
           - x86
+      drop_packages:
+        description: ' ← 可选：从固件里剔除不需要的包（空格或逗号分隔，如 "docker dockerd containerd runc"）。只走打镜像阶段，不重编 ImageBuilder'
+        required: false
+        default: ''
+        type: string
+      lan_ip:
+        description: ' ← 可选：默认管理地址（默认 192.168.10.1）。填别的值由首启脚本生效，同样不用重编 ImageBuilder'
+        required: false
+        default: '192.168.10.1'
+        type: string
 
   # 缓存保活：GitHub 会删掉「7 天未访问」的 actions/cache。
   # 本项目只在 immortalwrt 发新版时才构建，两版之间常隔几周 ——
@@ -432,26 +442,91 @@ jobs:
       #   v2 = 多一份 manifest.txt（image job 的包清单来源）
       # 老缓存里没有 manifest.txt，不换 key 会命中它然后在 image 阶段挂掉。
       # 以后再往 ibcache 里加文件，这里也要跟着升。
+      #
+      # 这个 key 只在这里算一次：Actions 缓存、ib-cache Release 备份、
+      # 缓存保存三处共用，避免改了一处忘了另一处。
+      - name: 算出 ImageBuilder 缓存 key
+        id: ibkey
+        env:
+          IB_KEY: ib-msm8916-v2-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config', 'scripts/build-config.sh', 'scripts/prepare-files.sh', 'scripts/files-8916/**', 'scripts/msm89xx/target/linux/msm89xx/image/**', 'scripts/msm89xx/target/linux/msm89xx/Makefile', 'scripts/msm89xx/package/**', 'diy-part1.sh', 'diy-part2.sh') }}
+        run: echo "key=$IB_KEY" >> "$GITHUB_OUTPUT"
+
       - name: 恢复 ImageBuilder 缓存
         id: ib
         continue-on-error: true
         uses: actions/cache/restore@v5
         with:
           path: ibcache
-          key: ib-msm8916-v2-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-${{ needs.setup.outputs.source }}-${{ hashFiles('config/base.config', 'config/devices/*.config', 'scripts/build-config.sh', 'scripts/prepare-files.sh', 'scripts/files-8916/**', 'scripts/msm89xx/target/linux/msm89xx/image/**', 'scripts/msm89xx/target/linux/msm89xx/Makefile', 'scripts/msm89xx/package/**', 'diy-part1.sh', 'diy-part2.sh') }}
+          key: ${{ steps.ibkey.outputs.key }}
+
+      # ── 二级保险：ib-cache Release 里的 IB 备份 ──────────────────────────
+      # 参考 AutoBuildImmortalWrt「IB 是现成产物、按 tag 取」的做法：
+      # 编好的 IB 按 key 存一份到 ib-cache 预发布标签下。
+      # 它脱离 actions/cache 的 7 天过期和 10 GB 配额淘汰 ——
+      # 缓存被清了 / 过期了 / 被配额挤掉了，这里几秒钟就能取回，不用再付 47 分钟冷编。
+      # 只在 Actions 缓存未命中时才试，取不到就正常冷编（continue-on-error）。
+      - name: 缓存未命中 → 从 ib-cache Release 取备份
+        id: ibdl
+        if: steps.ib.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.ibkey.outputs.key }}
+        run: |
+          set -eu
+          mkdir -p ibcache
+          gh release download ib-cache --repo "${{ github.repository }}" \
+            --pattern "$KEY.*" --dir ibcache || {
+            echo "ib-cache 里没有 $KEY 的备份，走正常编译"
+            rm -rf ibcache
+            exit 1
+          }
+          # 资产名带 key 前缀（$KEY.imagebuilder.tar.zst），还原成 ibcache 期望的文件名
+          for f in ibcache/"$KEY".*; do
+            [ -e "$f" ] || continue
+            b=$(basename "$f")
+            mv "$f" "ibcache/${b#"$KEY".}"
+          done
+          ls -lh ibcache
+          for f in imagebuilder.tar.zst build.config manifest.txt; do
+            [ -s "ibcache/$f" ] || { echo "ib-cache 备份缺 $f，作废"; rm -rf ibcache; exit 1; }
+          done
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+          echo "### ♻️ 命中 ib-cache Release 备份（Actions 缓存未命中）" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+      # 把「有没有现成 IB」收敛成一个开关：后面二十多个编译步骤只看它，
+      # 不用每个都写两遍 cache-hit 判断。
+      - name: 判定是否需要编译
+        id: gate
+        env:
+          CACHE_HIT: ${{ steps.ib.outputs.cache-hit }}
+          BACKUP_HIT: ${{ steps.ibdl.outputs.hit }}
+        run: |
+          if [ "$CACHE_HIT" = "true" ] || [ "$BACKUP_HIT" = "true" ]; then
+            echo "need=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "need=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: 缓存命中 → 跳过编译
-        if: steps.ib.outputs.cache-hit == 'true'
+        if: steps.gate.outputs.need == 'false'
+        env:
+          CACHE_HIT: ${{ steps.ib.outputs.cache-hit }}
         run: |
-          echo "### ✅ ImageBuilder 缓存命中，本次不编译" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [ "$CACHE_HIT" = "true" ]; then
+            echo "### ✅ ImageBuilder 缓存命中，本次不编译" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            echo "### ♻️ ImageBuilder 来自 ib-cache Release 备份，本次不编译" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
           ls -lh ibcache
-          [ -s ibcache/imagebuilder.tar.zst ] || { echo "::error::缓存的 IB tarball 是空的"; exit 1; }
-          [ -s ibcache/build.config ]        || { echo "::error::缓存的 build.config 是空的"; exit 1; }
+          [ -s ibcache/imagebuilder.tar.zst ] || { echo "::error::IB tarball 是空的"; exit 1; }
+          [ -s ibcache/build.config ]        || { echo "::error::build.config 是空的"; exit 1; }
+          [ -s ibcache/manifest.txt ]        || { echo "::error::manifest.txt 是空的"; exit 1; }
           echo "IB 包大小: $(du -h ibcache/imagebuilder.tar.zst | cut -f1)"
           echo "基底配置行数: $(wc -l < ibcache/build.config)"
 
-      # ── 以下全部只在 IB 未命中时执行 ─────────────────────────────────────
-      # IB 命中时 build job 只做一件事：把缓存里的 tarball 传成 artifact。
+      # ── 以下全部只在没有现成 IB 时执行 ───────────────────────────────────
+      # IB 命中时 build job 只做一件事：把现成 tarball 传成 artifact。
       # 释放磁盘（48 s）、装 apt 依赖（56 s）、编 mkbootimg、装 python 工具
       # 全都是「编译」才需要的，所以整段跳过。
       # 这一步把热启动的 build job 从 2 分 16 秒压到半分钟以内。
@@ -468,7 +543,7 @@ jobs:
           ./scripts/show_hardware_info.sh
 
       - name: Free Disk Space (Ubuntu)
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         uses: insightsengineering/disk-space-reclaimer@v1.1.2
         with:
           android: false
@@ -480,7 +555,7 @@ jobs:
           tools-cache: true
 
       - name: Initialization environment
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -493,7 +568,7 @@ jobs:
       # msm89xx 的 boot.img 是 `aboot-img` 规则调的 mkbootimg 生成的（image/Makefile），
       # 它不在 OpenWrt 的 host 工具里，只能单独装。IB 打镜像时同样需要它。
       - name: Cache mkbootimg deb
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         uses: actions/cache@v5
         with:
           path: downloads/mkbootimg_34.0.5-12build1_all.deb
@@ -502,7 +577,7 @@ jobs:
             mkbootimg-
 
       - name: mkbootimg build
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           mkdir -p downloads
           cd downloads
@@ -532,13 +607,13 @@ jobs:
           df -hT
 
       - name: Ensure Python build tools
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           python3 -m pip install --upgrade pip setuptools wheel
           python3 -m pip install Unidecode
 
       - name: Clone source code
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         working-directory: /mnt
         run: |
           df -hT $PWD
@@ -557,7 +632,7 @@ jobs:
       # 取法：target 声明的版本源码里有 → 用它；没有 → 取源码自带、且覆盖层有
       # config-<ver> 支持的最新版；都不满足 → 直接失败，绝不静默换内核。
       - name: 解析内核版本（锁定稳定版自带内核）
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         id: kver
         working-directory: /mnt/openwrt
         run: |
@@ -611,7 +686,7 @@ jobs:
           echo "✓ 本次编译使用内核 $PICK（来自源码 $REPO_BRANCH，非手工指定）"
 
       - name: Load custom DIY_P1_SH
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
           chmod +x $DIY_P1_SH
@@ -621,7 +696,7 @@ jobs:
       # 必须放在 DIY_P1 之后：msm89xx target 会把自己的 target/linux/generic/kernel-<ver> 拷进来，
       # 内核版本元数据在 target/linux/generic/kernel-<ver>（新版）或 include/kernel-<ver>（旧版）
       - name: 检查内核版本可用性
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         working-directory: /mnt/openwrt
         run: |
           KP="${KERNEL_PATCHVER:-$(sed -n 's/^KERNEL_PATCHVER:= *//p' target/linux/msm89xx/Makefile)}"
@@ -637,7 +712,7 @@ jobs:
           fi
 
       - name: Update feeds
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           cd openwrt
           ./scripts/feeds update -a
@@ -652,13 +727,13 @@ jobs:
           git -C feeds/packages ls-remote origin HEAD || true
 
       - name: Install feeds
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           cd openwrt
           ./scripts/feeds install -a -f
 
       - name: remove warning
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           chmod 755 $GITHUB_WORKSPACE/scripts/diy-part.sh
           $GITHUB_WORKSPACE/scripts/diy-part.sh
@@ -675,7 +750,7 @@ jobs:
       #   直接用这份现成的 Go 编 host Go。
       # 版本要求：Go 1.24 需要 >= 1.22.6 的引导，所以 Ubuntu 自带的 1.22.2 不够。
       - name: 准备外部 Go 引导（仅 arm64 宿主机）
-        if: steps.ib.outputs.cache-hit != 'true' && runner.arch == 'ARM64'
+        if: steps.gate.outputs.need == 'true' && runner.arch == 'ARM64'
         run: |
           VER=1.22.12
           OK=0
@@ -698,7 +773,7 @@ jobs:
           echo "GO_BOOTSTRAP_ROOT=/usr/local/go" >> "$GITHUB_ENV"
 
       - name: 生成 ImageBuilder 基底 .config
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           chmod +x scripts/build-config.sh
           scripts/build-config.sh --image-builder openwrt/.config
@@ -716,7 +791,7 @@ jobs:
           fi
 
       - name: Load custom DIY_P2_SH
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           chmod +x $DIY_P2_SH
           cd openwrt
@@ -724,7 +799,7 @@ jobs:
 
       # 放在 DIY_P2 之后：DIY_P2 会把 files-8916 覆盖层拷进 openwrt/files
       - name: 校验固件覆盖层文件
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           chmod +x scripts/check-files-overlay.sh
           scripts/check-files-overlay.sh
@@ -733,7 +808,7 @@ jobs:
       # 直接 curl 404 让整个 world 构建失败（#33 就是这么挂的）。当前配置不需要 rust，
       # 这里把它置空；真需要 rust 时会告警并原样保留。
       - name: 处理 rust host 编译
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           chmod +x scripts/fix-rust-host.sh
           scripts/fix-rust-host.sh openwrt
@@ -742,10 +817,10 @@ jobs:
         # 钉 sha：这个 action 会往 runner 里开 SSH，而 runner 持有 GITHUB_TOKEN 和
         # contents: write，是整条链路里权限最高的第三方组件，不能让上游主干改代码就生效。
         uses: WarpBuilds/action-debugger@34d2917fee828844b66d2097f65b1d9df6ce303d  # v2
-        if: ${{ steps.ib.outputs.cache-hit != 'true' && (inputs.ssh || contains(github.event.action, 'ssh')) }}
+        if: ${{ steps.gate.outputs.need == 'true' && (inputs.ssh || contains(github.event.action, 'ssh')) }}
 
       - name: make defconfig
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           cd openwrt
           make defconfig V=s
@@ -756,7 +831,7 @@ jobs:
       #   产出和源码对不上的固件（这种错误在设备上才暴露，很难查）。
       # tag 不可变 → 同一个 tag 反复跑 key 不变 → 第 2 次起必命中。
       - name: 恢复 ccache 缓存
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         continue-on-error: true
         id: cc
         uses: actions/cache/restore@v5
@@ -770,7 +845,7 @@ jobs:
             ccache-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
 
       - name: Setup ccache
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           mkdir -p /mnt/openwrt/.ccache
           export CCACHE_DIR=/mnt/openwrt/.ccache
@@ -795,7 +870,7 @@ jobs:
       # 宿主机二进制，restore 到 arm64 上会让整个工具链变成「能跑但架构不对」的垃圾，
       # 报错五花八门（Exec format error / 找不到 crt1.o）。两种架构各存一份。
       - name: 恢复工具链与主机工具缓存
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         continue-on-error: true
         id: owt
         uses: actions/cache/restore@v5
@@ -814,7 +889,7 @@ jobs:
       # dl 是下载源缓存，只省下载时间（实测 7.8 分钟 → 1.5 分钟）。
       # 下载物按哈希寻址，跨源码复用是安全的，所以 restore-keys 可以放宽到分支级。
       - name: 恢复下载源缓存
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         continue-on-error: true
         id: dl
         uses: actions/cache/restore@v5
@@ -826,7 +901,7 @@ jobs:
             dl-msm8916-${{ needs.setup.outputs.branch }}-${{ runner.arch }}-
 
       - name: 查看 openwrt 目录并校验配置
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           ls -la openwrt/ | head -30
           echo "--- openwrt/.config ---"
@@ -844,7 +919,7 @@ jobs:
           echo "✅ .config 仍是 msm89xx 目标，且 CONFIG_IB=y"
 
       - name: Download package
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           cd openwrt
           df -h . || true
@@ -863,7 +938,7 @@ jobs:
       # 下载完立刻存，不等编译：编译失败时这份缓存也保住了。
       # continue-on-error：存缓存失败（配额满 / key 已存在 / 网络抖）绝不能带走编译成果。
       - name: 保存下载源缓存
-        if: always() && steps.ib.outputs.cache-hit != 'true' && steps.dl.outputs.cache-hit != 'true'
+        if: always() && steps.gate.outputs.need == 'true' && steps.dl.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
@@ -871,13 +946,13 @@ jobs:
           key: ${{ steps.dl.outputs.cache-primary-key }}
 
       - name: 补丁应用预检
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         run: |
           cd openwrt
           bash $GITHUB_WORKSPACE/check-patches.sh
 
       - name: make -j$(nproc)
-        if: steps.ib.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.need == 'true'
         id: compile
         run: |
           cd openwrt
@@ -937,7 +1012,7 @@ jobs:
       # #2 就是被这一步带崩的 —— 路径写成了 /mnt/openwrt，而本仓库的 openwrt 就在工作目录下，
       # 一个目录都不存在，du 最后返回 2，bash -e 直接判失败，前面 56 分钟的编译成果全丢。
       - name: 构建体积统计与磁盘占用
-        if: (!cancelled()) && steps.ib.outputs.cache-hit != 'true'
+        if: (!cancelled()) && steps.gate.outputs.need == 'true'
         continue-on-error: true
         run: |
           set +e
@@ -972,7 +1047,7 @@ jobs:
       # 得到每个机型的 config.<机型>.config，供 Build_kmods 复现内核配置。
       - name: 整理 ImageBuilder 产物
         id: mkib
-        if: success() && steps.ib.outputs.cache-hit != 'true'
+        if: success() && steps.gate.outputs.need == 'true'
         run: |
           set -eu
           mkdir -p "$IB_CACHE"
@@ -1012,7 +1087,7 @@ jobs:
           echo "status=ok" >> "$GITHUB_OUTPUT"
 
       - name: 上传 ImageBuilder
-        if: steps.mkib.outputs.status == 'ok' || steps.ib.outputs.cache-hit == 'true'
+        if: steps.mkib.outputs.status == 'ok' || steps.gate.outputs.need == 'false'
         uses: actions/upload-artifact@v7
         with:
           name: imagebuilder
@@ -1020,20 +1095,62 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      # ── 把 IB 存一份到 ib-cache 预发布标签（二级保险）────────────────────
+      # Actions 缓存只有 7 天未访问过期 + 10 GB 配额 LRU 淘汰，都是静默发生；
+      # Release 资产不过期、不占缓存配额，缓存没了还能从这里取回。
+      # 资产名 $KEY.<文件名>，每个 key 4 个文件，只保留最新 2 个 key（约 1 GB）。
+      - name: 备份 ImageBuilder 到 ib-cache Release
+        if: steps.mkib.outputs.status == 'ok'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.ibkey.outputs.key }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          gh release view ib-cache --repo "$REPO" >/dev/null 2>&1 || \
+            gh release create ib-cache --repo "$REPO" --prerelease \
+              --title "ImageBuilder 缓存（自动维护，请勿删除）" \
+              --notes "build job 自动上传的 ImageBuilder 备份，按缓存 key 命名。Actions 缓存过期或被配额淘汰时，build job 会先从这里取，取不到才冷编。这不是固件发布，请勿手动删除。"
+          STAGE=$(mktemp -d)
+          for f in imagebuilder.tar.zst build.config manifest.txt meta.txt; do
+            cp "$IB_CACHE/$f" "$STAGE/$KEY.$f"
+            gh release upload ib-cache "$STAGE/$KEY.$f" --repo "$REPO" --clobber
+          done
+          echo "已上传 $KEY 的 4 个资产"
+          # 只留最新 2 个 key 的资产（按资产创建时间倒序，同 key 只算一次）
+          gh release view ib-cache --repo "$REPO" --json assets \
+            --jq '.assets[] | "\(.createdAt) \(.name)"' | sort -r \
+            | awk '
+                { ts=$1; name=$2
+                  key=name
+                  sub(/\.(imagebuilder\.tar\.zst|build\.config|manifest\.txt|meta\.txt)$/, "", key)
+                  if (!(key in seen)) { seen[key]=1; n++; rank[key]=n }
+                  print ts, name, rank[key]
+                }' > "$STAGE/assets.txt"
+          while read -r ts name rank; do
+            if [ "$rank" -gt 2 ]; then
+              echo "清理旧 IB 备份资产: $name"
+              gh release delete-asset ib-cache "$name" --repo "$REPO" --yes || true
+            fi
+          done < "$STAGE/assets.txt"
+
       # 放在最后、挂 always()：编译失败也要把工具链存下来。
       # 这是本次重构最实在的一处修复 —— 以前用 actions/cache 的自动保存，
       # 它的 post 步骤条件是 success()，#3 编译成功后死在统计步骤上，
       # 40 分钟编出来的工具链一个字都没存，下次只能从零再来。
       - name: 保存 ImageBuilder 缓存
-        if: always() && steps.mkib.outputs.status == 'ok'
+        # 从 ib-cache Release 取回的那种（ibdl.hit）也顺手回填 Actions 缓存，
+        # 下次就能走 9 秒的快路径。
+        if: always() && (steps.mkib.outputs.status == 'ok' || steps.ibdl.outputs.hit == 'true')
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: ibcache
-          key: ${{ steps.ib.outputs.cache-primary-key }}
+          key: ${{ steps.ibkey.outputs.key }}
 
       - name: 保存工具链缓存
-        if: always() && steps.ib.outputs.cache-hit != 'true' && steps.owt.outputs.cache-hit != 'true'
+        if: always() && steps.gate.outputs.need == 'true' && steps.owt.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
@@ -1047,7 +1164,7 @@ jobs:
           key: ${{ steps.owt.outputs.cache-primary-key }}
 
       - name: 保存 ccache
-        if: always() && steps.ib.outputs.cache-hit != 'true'
+        if: always() && steps.gate.outputs.need == 'true'
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
@@ -1067,6 +1184,8 @@ jobs:
       contents: read
     env:
       REPO_BRANCH: ${{ needs.setup.outputs.source }}
+      # 首启管理地址；空值（repository_dispatch）时 prepare-files.sh 用默认 192.168.10.1
+      LAN_IP: ${{ inputs.lan_ip }}
     strategy:
       fail-fast: false
       matrix:
@@ -1137,12 +1256,16 @@ jobs:
       # 保证「编译路径」和「IB 路径」产出的 files/ 完全一致。
       - name: 准备固件覆盖层
         run: |
-          chmod +x scripts/prepare-files.sh
+          chmod +x scripts/prepare-files.sh scripts/custom-lan-ip.sh
           scripts/prepare-files.sh "$GITHUB_WORKSPACE/overlay"
+          # lan_ip 只影响这一层覆盖：默认值不生成任何文件，不用动 IB 缓存 key
+          scripts/custom-lan-ip.sh "$GITHUB_WORKSPACE/overlay"
           echo "--- overlay 顶层 ---"
           ls -la overlay
           echo "--- uci-defaults ---"
           ls overlay/etc/uci-defaults 2>/dev/null || true
+          echo "--- 管理地址 ---"
+          echo "lan_ip=${LAN_IP:-192.168.10.1}"
 
       # 每个机型的完整 .config（供 Build_kmods 精确复现内核配置）。
       # 优先拿 build job 那份 defconfig 之后的配置改机型（最忠实）；
@@ -1199,6 +1322,20 @@ jobs:
           tr ' ' '\n' < ib-pkgs.txt | grep '^qcom-msm8916-' | grep -qv "openstick-$DEV-" && {
             echo "::error::清单里的机型固件包不是 $DEV 的"; exit 1; } || true
           echo "  本机型固件包: $(tr ' ' '\n' < ib-pkgs.txt | grep -c '^qcom-msm8916-') 个"
+
+      # 参考 AutoBuildImmortalWrt「PACKAGES 字符串按需拼」的做法：
+      # 触发时填 drop_packages，只改 image 阶段的 PACKAGES（追加 -<包名>），
+      # 不用改 base.config、更不用重编 IB —— 想给固件瘦身时省掉 47 分钟冷编。
+      - name: 按触发参数剔除包
+        env:
+          DROP: ${{ inputs.drop_packages }}
+        run: |
+          set -eu
+          [ -n "${DROP:-}" ] || { echo "未指定 drop_packages，固件保持默认包清单"; exit 0; }
+          chmod +x scripts/ib-drop-packages.sh
+          scripts/ib-drop-packages.sh "$GITHUB_WORKSPACE/ib-pkgs.txt" "$DROP"
+          echo "--- 剔除项 ---"
+          tr ' ' '\n' < "$GITHUB_WORKSPACE/ib-pkgs.txt" | grep '^-' | sort || true
 
       - name: make image
         run: |
@@ -1273,6 +1410,8 @@ jobs:
       # 再由 publish 汇总生成一份全量的 sha256sums。
       - name: 元数据加机型后缀
         if: steps.organize.outputs.status == 'success'
+        env:
+          DROP_LIST: ${{ inputs.drop_packages }}
         run: |
           set -eu
           cd "$FIRMWARE"
@@ -1294,6 +1433,8 @@ jobs:
             echo "device=$DEV"
             echo "source=$REPO_BRANCH"
             echo "kernel=$(sed -n 's/^kernel=//p' "$GITHUB_WORKSPACE"/ib/meta.txt 2>/dev/null || echo unknown)"
+            echo "lan_ip=${LAN_IP:-192.168.10.1}"
+            echo "dropped=$(printf '%s' "${DROP_LIST:-}" | tr '\n' ' ' | sed 's/ *$//')"
             echo "run=${{ github.run_number }}"
             echo "commit=${{ github.sha }}"
             echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1425,6 +1566,8 @@ jobs:
           # 实际产出的机型与内核，全部从 meta.<device>.txt 读
           DEVS=$(cd out && ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
           KVER=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^kernel=//p' | sort -u | tr '\n' ' ')
+          LANIP=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^lan_ip=//p' | sort -u | tr '\n' ' ')
+          DROPPED=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^dropped=//p' | sort -u | tr '\n' ' ' | sed 's/ *$//')
 
           {
             echo "## 高通 8916 系列 immortalwrt"
@@ -1433,7 +1576,8 @@ jobs:
             echo "- 版本: $KIND"
             echo "- 源码: https://github.com/immortalwrt/immortalwrt @ ${BR}"
             echo "- 内核: ${KVER:-unknown}（源码自带，未做任何替换）"
-            echo "- 管理地址: 192.168.10.1"
+            echo "- 管理地址: ${LANIP:-192.168.10.1}"
+            [ -z "$DROPPED" ] || echo "- 按触发参数剔除的包: \`${DROPPED}\`（对应固件 \`*.manifest\` 为准）"
             echo "- 默认用户 root，默认密码为空"
             echo ""
             echo "### 本次机型（$(echo $DEVS | wc -w) 个）"

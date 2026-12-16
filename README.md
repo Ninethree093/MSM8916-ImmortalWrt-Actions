@@ -68,6 +68,29 @@ manifest 是「这台机器实际装了哪些包」的权威答案（411 个真�
 
 **为什么 publish 单独一段**：以前 13 个 job 各自调 release-action 往同一个 tag 里塞文件，能不能全传上去看运气；而 `config.buildinfo`、`sha256sums` 这类文件名不带机型，只能靠「非 jz02v10 机型直接删掉」来避开覆盖，代价是全机型发布时校验和只覆盖了 jz02v10。现在元数据统一加机型后缀保留，校验和由 publish 一次性算全量。
 
+### 和 AutoBuildImmortalWrt 的关系
+
+[`AutoBuildImmortalWrt`](https://github.com/Ninethree093/AutoBuildImmortalWrt) 走的是另一条路：
+**不编译**，直接 `docker run immortalwrt/imagebuilder:<target>-openwrt-<版本>` 拉预编译的
+ImageBuilder 镜像，`make image` 时从官方二进制源装包，一次 5~10 分钟，不需要任何缓存。
+
+它的好处很明确，但**核心那一步搬不过来**：官方 ImageBuilder 里没有 `msm89xx` target
+（immortalwrt 源码 `target/linux/` 下没有这个目录，`releases/*/targets/msm89xx/` 也是 404）。
+把本项目的 411 个固件包和上游 `aarch64_generic` 五个源逐个比对：**225 个上游有**，但其中
+76 个版本已经漂移（feeds 跟分支 HEAD，上游二进制是发布快照），另有 186 个上游根本没有
+（143 个 kmod + 43 个其它：源码树核心包 / libc / 工具链库 / 本项目自定义包）。所以冷编这一步只能自己来。
+
+能搬的三件事已经落地：
+
+| 参考项目的做法 | 本项目对应实现 |
+| --- | --- |
+| IB 是现成产物，按 tag 从镜像库取 | 自建 IB 按 key 备份到 `ib-cache` 预发布标签；Actions 缓存未命中时先从这里取，不再怕 7 天过期 / 10 GB 配额淘汰 |
+| 触发时拼 `PACKAGES` 字符串，按需加/减包 | 触发参数 `drop_packages`：只改 image 阶段的清单（追加 `-<包名>`），瘦身固件不用重编 IB |
+| `custom_router_ip` / PPPoE 做成触发输入，`99-custom.sh` 首启落地 | 触发参数 `lan_ip`：首启 `99-custom-lan-ip` 写入管理地址，同样不用重编 IB |
+
+没搬的：Docker 镜像环境（我们直接解包自建 IB 更快，省一层容器）；官方二进制源装包（版本/ABI
+漂移，要钉死 feeds 到发布快照才可能，收益不确定，暂不做）。
+
 
 ## 源码版本：只跟最新稳定版
 
@@ -95,6 +118,8 @@ AUTO_BUILD=0      # 0=只报告，1=上游发新版时自动开编
 - **触发方式**：手动（Actions → Run workflow）、`repository_dispatch`、以及 `Watch_upstream` 在 `AUTO_BUILD=1` 时的自动触发
 - **机型**：下拉 `device`，`all` = 全部 13 个，否则只编选中的那个
 - **构建机**：`runner` 下拉，`arm`（默认，`ubuntu-24.04-arm` 原生 arm64）/ `x86`（`ubuntu-24.04` 兜底）
+- **按需剔除包**：`drop_packages`，空格或逗号分隔的包名（如 `docker dockerd containerd runc`），只走 image 阶段，不改 `.config`、不重编 IB；只能剔固件里本来就有的包，写错会提前报错
+- **管理地址**：`lan_ip` 默认 `192.168.10.1`；填别的值时由首启脚本 `99-custom-lan-ip` 生效，同样不用重编 IB
 
 > **换 arm64 runner 不会更快**，这点和 Debian/Ubuntu 那套镜像不一样：那边 `mmdebstrap` 在 x86 上要 QEMU 模拟 arm64，换原生 arm64 是数量级差别；而 OpenWrt 是交叉编译，x86 runner 上跑的就是 x86_64 的交叉编译器，**没有模拟开销**。所以 arm 只是省掉跨架构那点损耗，实测差异在个位数百分比内。
 >
@@ -167,6 +192,7 @@ publish **40 秒**传完 3.23 GB）。
 | 换 runner 架构（arm ↔ x86） | 全部（key 里带 `runner.arch`） | 65 min |
 | 7 天没构建 | 全部被 GitHub 删掉 | 65 min，**已由 `keepalive` 兜住** |
 | 缓存超 10 GB 被 LRU 淘汰 | 随机某一份 | 看淘汰的是哪份 |
+| Actions 缓存没了，但 `ib-cache` 备份还在 | 无（自动回退取备份） | 0（多花约 20 秒下载） |
 | 在 PR / 功能分支上跑 | 无 | **0** —— 默认分支的缓存全仓库可见 |
 | 改 README / docs | 无（不在 `hashFiles` 里） | 0 |
 | 重跑同一次构建 | 无 | 0 |
@@ -211,6 +237,11 @@ key 里必须带**源码 tag + 配置指纹**：源码一更新或配置一改�
 `cleanup` job 每次跑完按上表的份数裁剪。`ccache -M 3G` 也是这个原因 —— IB 命中时它根本用不上，
 只在「换 tag 冷编」时救一次急，不能让它把 IB / dl / 工具链挤掉。
 
+Actions 缓存之外，`ib` 还有一份**不占配额、不过期**的备份：编好的 IB 按 key 上传到
+`ib-cache` 预发布标签（只保留最新 2 个 key，约 1 GB）。Actions 缓存未命中时 build job
+会先 `gh release download` 取备份，取到就跳过 47 分钟冷编并顺手回填 Actions 缓存。
+`ib-cache` 是自动维护的缓存，不是固件发布，别手动删。
+
 ### 缓存为什么用 restore + save，而不是 actions/cache
 
 `actions/cache` 的自动保存在 post 步骤，条件是 `success()`。实测踩过：编译**成功了**，却死在后面的
@@ -222,7 +253,7 @@ key 里必须带**源码 tag + 配置指纹**：源码一更新或配置一改�
 - `actions/cache/save@v5` —— 挂 `always()`（失败也存）、`continue-on-error: true`（存缓存失败绝不能
   带走编译成果）
 
-IB 命中时这几步全部跳过（`if: steps.ib.outputs.cache-hit != 'true'`），因为那时连源码都不 clone。
+IB 命中（Actions 缓存或 `ib-cache` 备份）时这几步全部跳过（`if: steps.gate.outputs.need == 'true'`），因为那时连源码都不 clone。
 
 ### 内核：锁定源码自带，没有第二种结果
 
@@ -454,8 +485,31 @@ config/
 
 需要改的话直接改 `config/base.config` 里对应那行，13 个机型一起生效。只想改某个机型，就写进 `config/devices/<机型>.config`（后拼接，会覆盖 base）。
 
-- 管理地址：`192.168.10.1`
+- 管理地址：`192.168.10.1`（可用触发参数 `lan_ip` 在首启时改掉，不用重编 IB）
 - 默认用户：`root`，默认密码：空
+
+## 触发参数：只走 image 阶段的定制
+
+两个参数都只影响 image job 的输入（PACKAGES 清单 / 覆盖层），**不改 `.config`、不重编 IB**，
+热缓存下 4 分多钟出全机型：
+
+| 参数 | 默认 | 作用 | 例子 |
+| --- | --- | --- | --- |
+| `drop_packages` | 空 | 从固件里剔除包（空格或逗号分隔），实现是往 `PACKAGES` 追加 `-<包名>` | `docker dockerd containerd runc` |
+| `lan_ip` | `192.168.10.1` | 首启脚本 `99-custom-lan-ip` 写入的 LAN 地址 | `192.168.80.1` |
+
+```text
+drop_packages = docker,dockerd,containerd,runc,docker-compose
+lan_ip        = 192.168.80.1
+```
+
+几点说明：
+
+- `drop_packages` 只能剔**固件里本来就有的包**（清单来自 411 个包的 manifest），写错名字会直接报错，不会静默忽略
+- `-<包名>` 只去掉显式安装；别的包硬依赖它时 apk 仍会作为依赖装回来，最终以固件 `*.manifest` 为准
+- `kernel` / `base-files` / `libc` 等底层包由 IB 按版本自己补，不允许剔
+- 真正想把某个包**从源头去掉**（省冷编时间）要改 `config/base.config`，那会触发 IB 重编；只是不想要它进固件，用 `drop_packages` 就够了
+- 剔除记录会写进 `meta.<机型>.txt` 和 Release 说明
 
 ## 目录说明
 
@@ -468,6 +522,8 @@ diy-part1.sh                     打入 msm89xx target / package / toolchain，�
 diy-part2.sh                     改默认 IP、主题、files-8916 覆盖、校验 fullcone 补丁
 check-patches.sh                 编译前 backports 补丁预检
 scripts/build-config.sh          base.config + 机型 delta → .config
+scripts/ib-packages.sh           manifest → IB 的 PACKAGES 清单（image job 用）
+scripts/ib-drop-packages.sh      按 drop_packages 追加 -<包名>（image job 用）
 scripts/check-files-overlay.sh   校验 files-8916：每个 init.d 脚本都有人 enable、引用名对得上
 scripts/find-package.sh          包名 → make 目标目录（kmod 编译用）
 scripts/deps-ubuntu.txt          编译依赖清单（不用再 curl 远程文件当包名执行）
